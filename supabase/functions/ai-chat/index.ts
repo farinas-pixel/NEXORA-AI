@@ -34,7 +34,29 @@ function jsonResponse(body: Record<string, unknown>, status = 200): Response {
   });
 }
 
-Deno.serve(async (req: Request) => {
+export interface AiChatDeps {
+  getEnv: (key: string) => string | undefined;
+  createSupabaseClient: (url: string, anonKey: string, authHeader: string) => {
+    auth: {
+      getUser: () => Promise<{ data: { user: { id: string } | null }; error: unknown }>;
+    };
+  };
+  fetchFn: typeof fetch;
+}
+
+const defaultDeps: AiChatDeps = {
+  getEnv: (key: string) => Deno.env.get(key),
+  createSupabaseClient: (url: string, anonKey: string, authHeader: string) =>
+    createClient(url, anonKey, {
+      global: { headers: { Authorization: authHeader } },
+    }),
+  fetchFn: fetch,
+};
+
+export async function handleAiChatRequest(
+  req: Request,
+  deps: AiChatDeps = defaultDeps
+): Promise<Response> {
   // Handle CORS preflight
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -47,21 +69,62 @@ Deno.serve(async (req: Request) => {
     );
   }
 
+  // --------------------------------------------------------------------------
+  // Strict Server-Side Authentication Validation (Fail-Closed)
+  // --------------------------------------------------------------------------
+  const authHeader = req.headers.get("Authorization");
+  if (!authHeader || !authHeader.startsWith("Bearer ") || authHeader.slice(7).trim() === "") {
+    return jsonResponse(
+      { success: false, error: "Unauthorized: Missing or invalid Authorization header." },
+      401
+    );
+  }
+
+  const supabaseUrl = deps.getEnv("SUPABASE_URL");
+  const supabaseAnonKey = deps.getEnv("SUPABASE_ANON_KEY");
+
+  if (!supabaseUrl || !supabaseAnonKey) {
+    console.error("[ai-chat] Missing SUPABASE_URL or SUPABASE_ANON_KEY in environment.");
+    return jsonResponse(
+      { success: false, error: "Authentication service is not configured on the server." },
+      500
+    );
+  }
+
+  let authenticatedUserId: string;
+  try {
+    const supabase = deps.createSupabaseClient(supabaseUrl, supabaseAnonKey, authHeader);
+    const { data: userData, error: authError } = await supabase.auth.getUser();
+
+    if (authError || !userData?.user?.id) {
+      return jsonResponse(
+        { success: false, error: "Invalid or expired Supabase authentication session." },
+        401
+      );
+    }
+
+    authenticatedUserId = userData.user.id;
+  } catch (_authErr) {
+    console.error("[ai-chat] Authentication verification failed with exception.");
+    return jsonResponse(
+      { success: false, error: "Authentication verification failed." },
+      500
+    );
+  }
+
   const geminiApiKey =
-    Deno.env.get("GEMINI_API_KEY") ||
-    Deno.env.get("GEMINI_KEY") ||
-    Deno.env.get("GOOGLE_API_KEY") ||
-    Deno.env.get("GOOGLE_GEMINI_API_KEY") ||
-    Deno.env.get("GEMINI_APIKEY");
+    deps.getEnv("GEMINI_API_KEY") ||
+    deps.getEnv("GEMINI_KEY") ||
+    deps.getEnv("GOOGLE_API_KEY") ||
+    deps.getEnv("GOOGLE_GEMINI_API_KEY") ||
+    deps.getEnv("GEMINI_APIKEY");
 
   if (!geminiApiKey || geminiApiKey.trim() === "") {
-    const presentKeys = Object.keys(Deno.env.toObject()).map(k => k.trim());
-    console.error("[ai-chat] Missing GEMINI_API_KEY secret in Supabase environment. Present env keys:", presentKeys);
+    console.error("[ai-chat] Missing GEMINI_API_KEY secret in Supabase environment.");
     return jsonResponse(
       {
         success: false,
         error: "AI backend configuration error: GEMINI_API_KEY secret is not set.",
-        availableKeys: presentKeys,
       },
       500
     );
@@ -77,49 +140,21 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  const { userId, conversationId, message, context } = body;
+  const { userId, message, context } = body;
 
-  if (!userId || !message || typeof message !== "string" || message.trim() === "") {
+  // Reject if client supplies a userId that does not match the verified session
+  if (userId !== undefined && userId !== null && userId !== authenticatedUserId) {
     return jsonResponse(
-      { success: false, error: "Missing required fields: userId and message." },
-      400
+      { success: false, error: "Forbidden: user ID does not match authenticated session." },
+      403
     );
   }
 
-  // --------------------------------------------------------------------------
-  // Server-Side Authentication Validation
-  // Validates the requesting user against Supabase Auth to isolate user data.
-  // --------------------------------------------------------------------------
-  const authHeader = req.headers.get("Authorization");
-  const supabaseUrl = Deno.env.get("SUPABASE_URL");
-  const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY");
-
-  if (authHeader && supabaseUrl && supabaseAnonKey) {
-    try {
-      const supabase = createClient(supabaseUrl, supabaseAnonKey, {
-        global: { headers: { Authorization: authHeader } },
-      });
-
-      const { data: userData, error: authError } = await supabase.auth.getUser();
-
-      if (authError || !userData?.user) {
-        return jsonResponse(
-          { success: false, error: "Invalid or expired Supabase authentication session." },
-          401
-        );
-      }
-
-      // Ensure authenticated user can only process for their own account
-      if (userData.user.id !== userId) {
-        return jsonResponse(
-          { success: false, error: "Forbidden: user ID does not match authenticated session." },
-          403
-        );
-      }
-    } catch (authErr) {
-      console.warn("[ai-chat] Auth verification warning:", authErr);
-      // Proceed gracefully if internal auth lookup experiences a transient issue
-    }
+  if (!message || typeof message !== "string" || message.trim() === "") {
+    return jsonResponse(
+      { success: false, error: "Missing required field: message." },
+      400
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -187,7 +222,7 @@ Length: Keep chat responses clear and conversational, optimized for both screen 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-      const response = await fetch(url, {
+      const response = await deps.fetchFn(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(geminiPayload),
@@ -262,4 +297,8 @@ Length: Keep chat responses clear and conversational, optimized for both screen 
     },
     502
   );
-});
+}
+
+if (typeof Deno !== "undefined" && typeof Deno.serve === "function") {
+  Deno.serve((req: Request) => handleAiChatRequest(req));
+}
