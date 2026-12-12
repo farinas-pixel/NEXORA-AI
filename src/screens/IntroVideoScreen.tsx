@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
   TouchableOpacity,
   Platform,
   StatusBar,
+  ActivityIndicator,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
 import { theme } from '../theme';
@@ -23,6 +24,7 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
   const insets = useSafeAreaInsets();
   const hasNavigatedRef = useRef(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
 
   const handleFinish = useCallback(() => {
     if (hasNavigatedRef.current) return;
@@ -33,23 +35,95 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
   const player = useVideoPlayer(introVideoAsset, (p) => {
     p.loop = false;
     p.muted = false;
-    try {
-      p.play();
-    } catch {
-      // In case browser autoplay policy blocks unmuted audio on web before gesture
-    }
   });
 
+  const safePlay = useCallback(() => {
+    if (hasNavigatedRef.current) return;
+
+    if (Platform.OS === 'web') {
+      const mountedVideos = (player as any)._mountedVideos as Set<HTMLVideoElement> | undefined;
+      if (mountedVideos && mountedVideos.size > 0) {
+        mountedVideos.forEach((video) => {
+          const promise = video.play();
+          if (promise && typeof promise.catch === 'function') {
+            promise.catch((err) => {
+              // If unmuted autoplay is blocked by browser policy, fallback immediately to muted autoplay
+              if (err && err.name === 'NotAllowedError') {
+                player.muted = true;
+                setIsMuted(true);
+                video.muted = true;
+                video.play().catch(() => {});
+              }
+            });
+          }
+        });
+        return;
+      }
+    }
+
+    try {
+      player.play();
+    } catch {
+      try {
+        player.muted = true;
+        setIsMuted(true);
+        player.play();
+      } catch {
+        // If playback cannot start, safety timer will transition
+      }
+    }
+  }, [player]);
+
+  // Screen focus handling
+  useFocusEffect(
+    useCallback(() => {
+      if (player.status === 'readyToPlay' && !player.playing) {
+        safePlay();
+      }
+      return () => {
+        try {
+          player.pause();
+        } catch {
+          // ignore
+        }
+      };
+    }, [player, safePlay])
+  );
+
+  // Video player event listeners and lifecycle
   useEffect(() => {
+    // If player is already ready on mount, trigger playback immediately
+    if (player.status === 'readyToPlay') {
+      setIsLoading(false);
+      safePlay();
+    }
+
     const endSub = player.addListener('playToEnd', () => {
       handleFinish();
     });
 
     const statusSub = player.addListener('statusChange', ({ status }) => {
-      if (status === 'error') {
+      if (status === 'readyToPlay') {
+        setIsLoading(false);
+        safePlay();
+      } else if (status === 'error') {
+        setIsLoading(false);
         handleFinish();
       }
     });
+
+    const playingSub = player.addListener('playingChange', ({ isPlaying }) => {
+      if (isPlaying) {
+        setIsLoading(false);
+      }
+    });
+
+    // Short check to guarantee playback starts once view mounts
+    const mountCheckTimer = setTimeout(() => {
+      if (!player.playing) {
+        safePlay();
+      }
+    }, 200);
 
     // Fallback safety timeout in case video fails or hangs
     const safetyTimer = setTimeout(() => {
@@ -59,21 +133,16 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
     return () => {
       endSub.remove();
       statusSub.remove();
+      playingSub.remove();
+      clearTimeout(mountCheckTimer);
       clearTimeout(safetyTimer);
     };
-  }, [player, handleFinish]);
+  }, [player, safePlay, handleFinish]);
 
   const toggleSound = () => {
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
     player.muted = nextMuted;
-    if (!player.playing) {
-      try {
-        player.play();
-      } catch {
-        // ignore
-      }
-    }
   };
 
   return (
@@ -87,6 +156,13 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
         nativeControls={false}
         contentFit="contain"
       />
+
+      {/* Loading Indicator */}
+      {isLoading && (
+        <View style={styles.loadingContainer} pointerEvents="none">
+          <ActivityIndicator size="large" color="#00E5FF" />
+        </View>
+      )}
 
       {/* Top Floating Audio Control */}
       <View style={[styles.controlsOverlay, { top: Math.max(insets.top + 12, 20) }]}>
@@ -128,6 +204,16 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     backgroundColor: '#05020B',
+  },
+  loadingContainer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
+    zIndex: 5,
   },
   controlsOverlay: {
     position: 'absolute',
