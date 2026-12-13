@@ -14,23 +14,29 @@ interface SplashScreenProps {
 export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
   const progressAnim = useRef(new Animated.Value(0)).current;
-  const { isAuthenticated, isAuthReady, t } = useApp();
+  const { isAuthenticated, isAuthReady, hasCompletedOnboarding, hasCompletedIntro, hasSelectedLanguage, t } = useApp();
   const animationDoneRef = useRef(false);
   const hasNavigatedRef = useRef(false);
   const authStateRef = useRef({ isAuthenticated, isAuthReady });
   authStateRef.current = { isAuthenticated, isAuthReady };
 
   const tryNavigate = React.useCallback(() => {
-    if (!animationDoneRef.current || hasNavigatedRef.current) {
+    if (!animationDoneRef.current || !isAuthReady || hasNavigatedRef.current) {
       return;
     }
     hasNavigatedRef.current = true;
-    if (authStateRef.current.isAuthenticated) {
+    // Intro video takes priority on first-ever launch.
+    if (!hasCompletedIntro) {
+      navigation.replace('IntroVideo');
+    } else if (!hasSelectedLanguage) {
+      // First launch after intro: show language selection.
+      navigation.replace('Language');
+    } else if (authStateRef.current.isAuthenticated) {
       navigation.replace('Home');
     } else {
       navigation.replace('Welcome');
     }
-  }, [navigation]);
+  }, [navigation, hasCompletedIntro, hasSelectedLanguage, isAuthReady]);
 
   useEffect(() => {
     // Smooth progress bar loading sequence matching Screen 01 reference

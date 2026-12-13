@@ -35,7 +35,7 @@ const LANGUAGES: LanguageOption[] = [
 
 export const LanguageScreen: React.FC<LanguageScreenProps> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
-  const { user, isAuthenticated, appLanguage, setAppLanguage, setAiLanguage, t } = useApp();
+  const { user, isAuthenticated, appLanguage, setAppLanguage, setAiLanguage, completeLanguageSelection, t } = useApp();
   const [selectedCode, setSelectedCode] = useState<string>(appLanguage);
   const [saving, setSaving] = useState<boolean>(false);
 
@@ -56,6 +56,7 @@ export const LanguageScreen: React.FC<LanguageScreenProps> = ({ navigation }) =>
         selectedCode === 'ta-IN' ? 'ta-IN' : selectedCode === 'hi-IN' ? 'hi-IN' : 'en-US';
       await setAppLanguage(targetLang);
       await setAiLanguage(selectedCode === 'ta-IN' ? 'ta' : selectedCode === 'hi-IN' ? 'hi' : 'en');
+      await completeLanguageSelection();
 
       if (user && chosen) {
         await StorageService.saveUserProfile({

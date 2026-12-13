@@ -11,7 +11,7 @@ import {
 import { SpeechService } from '../services/voice/speechService';
 import { ToolManager } from '../services/tools/toolManager';
 import { supabase } from '../services/auth/supabaseClient';
-import { signIn as supabaseSignIn, signUp as supabaseSignUp, signOut as supabaseSignOut, resetPassword as supabaseResetPassword, restoreSession } from '../services/auth/authService';
+import { signIn as supabaseSignIn, signUp as supabaseSignUp, signOut as supabaseSignOut, resetPassword as supabaseResetPassword, restoreSession, type RestoreSessionResult } from '../services/auth/authService';
 import { supabaseDataService } from '../services/backend/supabaseDataService';
 import * as SecureStore from '../services/secureStore';
 import { AIBrain, RobotReaction, VisualEnvironment, InferredContext, DetectedLanguage, AgentRole } from '../services/ai/aiBrain';
@@ -131,6 +131,12 @@ interface AppContextType {
   hasCompletedOnboarding: boolean;
   completeOnboarding: () => Promise<void>;
   resetOnboarding: () => Promise<void>;
+  hasCompletedIntro: boolean;
+  completeIntro: () => Promise<void>;
+  resetIntro: () => Promise<void>;
+  hasSelectedLanguage: boolean;
+  completeLanguageSelection: () => Promise<void>;
+  resetLanguageSelection: () => Promise<void>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 
   // Network State
@@ -138,6 +144,9 @@ interface AppContextType {
 
   // Authentication Initialization Lifecycle
   isAuthReady: boolean;
+  restoreStatus: 'idle' | 'restoring' | 'success' | 'no-session' | 'error';
+  restoreError: Error | null;
+  retryRestoreSession: () => Promise<void>;
 }
 
 const INITIAL_MESSAGES: ChatMessage[] = [];
@@ -196,6 +205,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [appLanguage, setAppLanguageState] = useState<AppLanguage>('en-US');
   const [aiLanguage, setAiLanguageState] = useState<string>('auto');
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState<boolean>(false);
+  const [hasCompletedIntro, setHasCompletedIntro] = useState<boolean>(false);
+  const [hasSelectedLanguage, setHasSelectedLanguage] = useState<boolean>(false);
+  const [restoreStatus, setRestoreStatus] = useState<'idle' | 'restoring' | 'success' | 'no-session' | 'error'>('idle');
+  const [restoreError, setRestoreError] = useState<Error | null>(null);
 
   const [isOnline, setIsOnline] = useState<boolean>(true);
 
@@ -307,7 +320,110 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []); // Registered once per provider mount lifecycle
 
-  // Load persistent data on startup, including auth session & local preferences
+  // Prevent overlapping restoration requests
+  const restoreInProgressRef = useRef<boolean>(false);
+
+  // Session restoration with bounded retry. Extracted so it can be reused by
+  // retryRestoreSession without duplicating logic.
+  const performSessionRestore = useCallback(async (): Promise<void> => {
+    // Prevent overlapping restoration requests
+    if (restoreInProgressRef.current) {
+      return;
+    }
+    restoreInProgressRef.current = true;
+
+    try {
+      const SESSION_RESTORE_TIMEOUT_MS = 10000;
+      const MAX_RESTORE_RETRIES = 1;
+
+      let finalRestoreStatus: 'idle' | 'restoring' | 'success' | 'no-session' | 'error' = 'idle';
+
+      setRestoreStatus('restoring');
+      setRestoreError(null);
+
+      for (let attempt = 0; attempt <= MAX_RESTORE_RETRIES; attempt++) {
+        try {
+          const result = await Promise.race([
+            restoreSession(),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Session restoration timeout')), SESSION_RESTORE_TIMEOUT_MS)
+            ),
+          ]);
+
+          // restoreSession now returns a typed result instead of swallowing errors.
+          if (result.status === 'success') {
+            StorageService.setActiveUser(result.profile.id);
+            userRef.current = result.profile;
+            setUser(result.profile);
+            setIsAuthenticated(true);
+            setRestoreStatus('success');
+            finalRestoreStatus = 'success';
+            setRestoreError(null);
+            StorageService.isolateAndMigrateLegacyRecords(result.profile.id).catch((e) => {
+              console.warn('[AppContext] Safe legacy migration notice:', e);
+            });
+            DataResetService.ensureTargetedReset().catch((e) => {
+              console.warn('[AppContext] Targeted data reset notice:', e);
+            });
+            loadUserDataRef.current(result.profile.id).catch((e) => {
+              console.warn('[AppContext] Startup loadUserData notice:', e);
+            });
+            SocialService.syncPublicProfile(result.profile.name, result.profile.email).catch(() => {});
+            break;
+          }
+
+          if (result.status === 'no-session') {
+            // Genuine confirmed no-session — route to Welcome, not retry.
+            // Clear any stale authenticated user state so cached local data
+            // cannot leave isAuthenticated=true without a Supabase session.
+            setIsAuthenticated(false);
+            setUser(null);
+            userRef.current = null;
+            StorageService.setActiveUser(null);
+            setRestoreStatus('no-session');
+            finalRestoreStatus = 'no-session';
+            setRestoreError(null);
+            DataResetService.ensureTargetedReset().catch((e) => {
+              console.warn('[AppContext] Targeted local data reset notice:', e);
+            });
+            break;
+          }
+
+          // result.status === 'error': network/Supabase failure — treat as uncertain,
+          // retry if attempts remain, otherwise mark uncertain without setting isAuthReady.
+          if (attempt < MAX_RESTORE_RETRIES) {
+            continue;
+          }
+          setRestoreStatus('error');
+          finalRestoreStatus = 'error';
+          setRestoreError(result.error);
+        } catch (err) {
+          // Timeout or unexpected exception from Promise.race
+          if (attempt < MAX_RESTORE_RETRIES) {
+            continue;
+          }
+          setRestoreStatus('error');
+          finalRestoreStatus = 'error';
+          setRestoreError(err as Error);
+        }
+      }
+
+      hasCompletedAuthResolutionRef.current = true;
+      // Only set isAuthReady when restoration is definitively resolved
+      // (success or no-session). On error/uncertain, keep false for retry.
+      if (finalRestoreStatus === 'success' || finalRestoreStatus === 'no-session') {
+        setIsAuthReady(true);
+      }
+    } finally {
+      restoreInProgressRef.current = false;
+    }
+  }, []);
+
+  const retryRestoreSession = useCallback(async () => {
+    await performSessionRestore();
+  }, [performSessionRestore]);
+
+      // Load persistent data on startup, including auth session & local preferences
   useEffect(() => {
     let isMounted = true;
 
@@ -319,55 +435,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     (async () => {
       try {
-        const [savedLang, savedAiLang, savedOnboarded, savedDevices] = await Promise.all([
+        const [savedLang, savedAiLang, savedOnboarded, savedIntro, savedLangSelected, savedDevices] = await Promise.all([
           StorageService.getAppLanguage(),
           StorageService.getAiLanguage(),
           StorageService.getOnboardingCompleted(),
+          StorageService.getIntroCompleted(),
+          StorageService.getLanguageSelected(),
           StorageService.getDevices(),
         ]);
         if (!isMounted) return;
         setAppLanguageState(savedLang);
         setAiLanguageState(savedAiLang);
         setHasCompletedOnboarding(savedOnboarded);
+        setHasCompletedIntro(savedIntro);
+        setHasSelectedLanguage(savedLangSelected || savedLang !== 'en-US');
         setDevices(savedDevices);
       } catch (err) {
         console.warn('[AppContext] Error loading local startup preferences:', err);
       }
 
-      try {
-        const restoredProfile = await restoreSession();
-        if (!isMounted) return;
-
-        if (restoredProfile) {
-          StorageService.setActiveUser(restoredProfile.id);
-          userRef.current = restoredProfile;
-          setUser(restoredProfile);
-          setIsAuthenticated(true);
-          // Safely isolate and migrate legacy unpartitioned records for verified owner
-          StorageService.isolateAndMigrateLegacyRecords(restoredProfile.id).catch((e) => {
-            console.warn('[AppContext] Safe legacy migration notice:', e);
-          });
-          DataResetService.ensureTargetedReset().catch((e) => {
-            console.warn('[AppContext] Targeted data reset notice:', e);
-          });
-          loadUserDataRef.current(restoredProfile.id).catch((e) => {
-            console.warn('[AppContext] Startup loadUserData notice:', e);
-          });
-          SocialService.syncPublicProfile(restoredProfile.name, restoredProfile.email).catch(() => {});
-        } else {
-          // Even without restored profile, ensure local data reset runs in background
-          DataResetService.ensureTargetedReset().catch((e) => {
-            console.warn('[AppContext] Targeted local data reset notice:', e);
-          });
-        }
-      } catch (err) {
-        console.warn('[AppContext] Error restoring session on startup:', err);
-      } finally {
-        if (isMounted) {
-          hasCompletedAuthResolutionRef.current = true;
-          setIsAuthReady(true);
-        }
-      }
+      await performSessionRestore();
     })();
 
     return () => {
@@ -377,7 +464,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         sessionRestoreStartedRef.current = false;
       }
     };
-  }, []);
+  }, [performSessionRestore]);
 
   const signIn = useCallback(async (email: string, password: string) => {
     const result = await supabaseSignIn(email, password);
@@ -951,6 +1038,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await StorageService.setOnboardingCompleted(false);
   }, []);
 
+  const completeIntro = useCallback(async () => {
+    setHasCompletedIntro(true);
+    await StorageService.setIntroCompleted(true);
+  }, []);
+
+  const resetIntro = useCallback(async () => {
+    setHasCompletedIntro(false);
+    await StorageService.setIntroCompleted(false);
+  }, []);
+
+  const completeLanguageSelection = useCallback(async () => {
+    setHasSelectedLanguage(true);
+    await StorageService.setLanguageSelected(true);
+  }, []);
+
+  const resetLanguageSelection = useCallback(async () => {
+    setHasSelectedLanguage(false);
+    await StorageService.setLanguageSelected(false);
+  }, []);
+
   const t = useCallback(
     (key: TranslationKey, params?: Record<string, string | number>) => {
       return translate(key, appLanguage, params);
@@ -1066,9 +1173,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         hasCompletedOnboarding,
         completeOnboarding,
         resetOnboarding,
+        hasCompletedIntro,
+        completeIntro,
+        resetIntro,
+        hasSelectedLanguage,
+        completeLanguageSelection,
+        resetLanguageSelection,
         t,
         isOnline,
         isAuthReady,
+        restoreStatus,
+        restoreError,
+        retryRestoreSession,
       }}
     >
       {children}

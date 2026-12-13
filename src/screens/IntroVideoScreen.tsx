@@ -12,6 +12,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { Ionicons } from '@expo/vector-icons';
 import { theme } from '../theme';
+import { useApp } from '../context/AppContext';
 import type { ScreenNavProp } from '../types/navigation';
 
 interface IntroVideoScreenProps {
@@ -25,6 +26,14 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
   const hasNavigatedRef = useRef(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const { completeIntro, hasCompletedIntro } = useApp();
+
+  const handleVideoComplete = useCallback(async () => {
+    if (hasNavigatedRef.current) return;
+    hasNavigatedRef.current = true;
+    await completeIntro();
+    navigation.replace('Splash');
+  }, [navigation, completeIntro]);
 
   const handleFinish = useCallback(() => {
     if (hasNavigatedRef.current) return;
@@ -99,7 +108,7 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
     }
 
     const endSub = player.addListener('playToEnd', () => {
-      handleFinish();
+      handleVideoComplete();
     });
 
     const statusSub = player.addListener('statusChange', ({ status }) => {
@@ -117,6 +126,15 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
         setIsLoading(false);
       }
     });
+
+    // Safety guard: if intro was already completed (e.g., async storage loaded
+    // after initial render), do not replay the video. Navigate away immediately.
+    useEffect(() => {
+      if (hasCompletedIntro && !hasNavigatedRef.current) {
+        hasNavigatedRef.current = true;
+        navigation.replace('Splash');
+      }
+    }, [hasCompletedIntro, navigation]);
 
     // Short check to guarantee playback starts once view mounts
     const mountCheckTimer = setTimeout(() => {

@@ -81,18 +81,18 @@ export const RootNavigator: React.FC = () => {
       }}
     >
       <Stack.Navigator
-        initialRouteName="IntroVideo"
+        initialRouteName="Splash"
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: theme.colors.background.primary },
           animation: 'fade',
         }}
       >
-        {/* Intro Robot Video Screen played immediately on cold launch before Splash */}
-        <Stack.Screen name="IntroVideo" component={IntroVideoScreen} />
-
-        {/* Splash is always available during initialization */}
+        {/* Splash is always the initial route and the single routing gatekeeper */}
         <Stack.Screen name="Splash" component={SplashScreen} />
+
+        {/* IntroVideo is mounted statically; SplashScreen decides whether to navigate to it */}
+        <Stack.Screen name="IntroVideo" component={IntroVideoScreen} />
 
         {/* Once isAuthReady is resolved: mount appropriate stack */}
         {!isAuthReady ? (

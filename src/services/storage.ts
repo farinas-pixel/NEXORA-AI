@@ -178,6 +178,8 @@ const STORAGE_KEYS = {
   AUTOMATIONS: '@nexora_automations_v2',
   APP_LANGUAGE: '@nexora_app_language',
   ONBOARDING_COMPLETED: '@nexora_onboarding_completed',
+  INTRO_COMPLETED: '@nexora_intro_completed',
+  LANGUAGE_SELECTED: '@nexora_language_selected',
   AI_LANGUAGE: '@nexora_ai_language',
   DELETED_REMINDERS: '@nexora_deleted_reminders',
   HEALTH_RECORDS: '@nexora_health_records',
@@ -739,6 +741,40 @@ export const StorageService = {
       await AsyncStorage.setItem(STORAGE_KEYS.ONBOARDING_COMPLETED, completed ? 'true' : 'false');
     } catch (e) {
       console.warn('[StorageService] Failed to save onboarding status:', e);
+    }
+  },
+
+  async getIntroCompleted(): Promise<boolean> {
+    try {
+      const val = await AsyncStorage.getItem(STORAGE_KEYS.INTRO_COMPLETED);
+      return val === 'true';
+    } catch {
+      return false;
+    }
+  },
+
+  async setIntroCompleted(completed: boolean): Promise<void> {
+    try {
+      await AsyncStorage.setItem(STORAGE_KEYS.INTRO_COMPLETED, completed ? 'true' : 'false');
+    } catch (e) {
+      console.warn('[StorageService] Failed to save intro status:', e);
+    }
+  },
+
+  async getLanguageSelected(): Promise<boolean> {
+    try {
+      const val = await AsyncStorage.getItem(STORAGE_KEYS.LANGUAGE_SELECTED);
+      return val === 'true';
+    } catch {
+      return false;
+    }
+  },
+
+  async setLanguageSelected(selected: boolean): Promise<void> {
+    try {
+      await AsyncStorage.setItem(STORAGE_KEYS.LANGUAGE_SELECTED, selected ? 'true' : 'false');
+    } catch (e) {
+      console.warn('[StorageService] Failed to save language selection status:', e);
     }
   },
 

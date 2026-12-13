@@ -276,8 +276,13 @@ export const signOut = async () => {
   }
 };
 
-/** Restore session on app launch */
-export const restoreSession = async (): Promise<UserProfile | null> => {
+export type RestoreSessionResult =
+  | { status: 'success'; profile: UserProfile }
+  | { status: 'no-session'; profile: null }
+  | { status: 'error'; error: Error };
+
+/** Restore session on app launch. Distinguishes no-session from network/Supabase errors. */
+export const restoreSession = async (): Promise<RestoreSessionResult> => {
   try {
     // 1. Detect tokens from URL hash or query params if present (e.g. email verification callback or password reset)
     let initialUrl: string | null = null;
@@ -312,11 +317,9 @@ export const restoreSession = async (): Promise<UserProfile | null> => {
     }
 
     if (!session || !session.user) {
-      const localProfile = await StorageService.getUserProfile().catch(() => null);
-      if (localProfile && localProfile.id) {
-        return localProfile;
-      }
-      return null;
+      // Cached local profile data alone cannot establish authentication.
+      // Only a valid Supabase authenticated session can produce status 'success'.
+      return { status: 'no-session', profile: null };
     }
 
     // Build or restore profile safely for authenticated session user
@@ -352,8 +355,10 @@ export const restoreSession = async (): Promise<UserProfile | null> => {
     // Keep SecureStore backup updated with verified active user
     await SecureStore.setItemAsync(USER_PROFILE_KEY, JSON.stringify(profile)).catch(() => {});
 
-    return profile;
-  } catch {
-    return null;
+    return { status: 'success', profile };
+  } catch (err) {
+    // Do not swallow network/Supabase errors — return them as distinct 'error' status
+    // so callers can distinguish genuine no-session from temporary failure.
+    return { status: 'error', error: err as Error };
   }
 };
