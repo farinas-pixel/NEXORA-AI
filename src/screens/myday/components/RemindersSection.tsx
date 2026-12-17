@@ -23,6 +23,7 @@ interface RemindersSectionProps {
   onAddNewReminder: () => void;
   onViewAll?: () => void;
   isCompactPreview?: boolean;
+  onRetrySync?: (id: string) => Promise<void>;
 }
 
 export const RemindersSection: React.FC<RemindersSectionProps> = ({
@@ -41,6 +42,7 @@ export const RemindersSection: React.FC<RemindersSectionProps> = ({
   onAddNewReminder,
   onViewAll,
   isCompactPreview = false,
+  onRetrySync,
 }) => {
   const [filter, setFilter] = useState<ReminderFilterType>('all');
 
@@ -368,6 +370,18 @@ export const RemindersSection: React.FC<RemindersSectionProps> = ({
                       >
                         <Ionicons name="leaf-outline" size={13} color={NatureTheme.colors.sage} />
                         <Text style={styles.relaxBtnText}>Relax {rem.relaxationMinutes}m</Text>
+                      </TouchableOpacity>
+                    ) : null}
+
+                    {rem.syncStatus === 'pending_sync' || rem.syncStatus === 'failed' ? (
+                      <TouchableOpacity
+                        style={[styles.actionBtn, styles.syncBtn]}
+                        onPress={() => onRetrySync?.(rem.id)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Retry sync for ${rem.title}`}
+                      >
+                        <Ionicons name="refresh-outline" size={13} color={NatureTheme.colors.sage} />
+                        <Text style={styles.actionBtnText}>Retry Sync</Text>
                       </TouchableOpacity>
                     ) : null}
 
@@ -727,6 +741,11 @@ const styles = StyleSheet.create({
     color: NatureTheme.colors.sage,
     fontSize: 10,
     fontWeight: '700',
+  },
+  syncBtn: {
+    backgroundColor: 'rgba(0, 229, 255, 0.12)',
+    borderColor: 'rgba(0, 229, 255, 0.3)',
+    borderWidth: 1,
   },
   deleteBtn: {
     backgroundColor: 'rgba(239, 68, 68, 0.08)',

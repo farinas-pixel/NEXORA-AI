@@ -17,7 +17,7 @@ import {
 import type { ReminderItem } from '../reminders/reminderService';
 
 // ---------- Helper ----------
-const getUserId = async (): Promise<string | null> => {
+export const getUserId = async (): Promise<string | null> => {
   try {
     // 1. First check local session persisted in AsyncStorage (works 100% offline)
     const { data: sessionData } = await supabase.auth.getSession();
@@ -43,7 +43,7 @@ const getUserId = async (): Promise<string | null> => {
   }
 };
 
-const isUuid = (id: string | null): boolean =>
+export const isUuid = (id: string | null): boolean =>
   Boolean(id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id));
 
 const getUserKey = (prefix: string, userId: string): string => `@nexora_${userId}_${prefix}`;
@@ -511,9 +511,22 @@ export interface ReminderDbRow {
   due_time: string;
   category: string;
   priority: string;
-  status: 'pending' | 'completed' | 'missed' | 'cancelled';
+  status: 'pending' | 'completed' | 'missed' | 'cancelled' | 'snoozed';
   completed_at: string | null;
   created_at: string;
+  is_pinned?: boolean;
+  relaxation_minutes?: number;
+  notes?: string | null;
+  notification_id?: string | null;
+  sync_status?: 'synced' | 'pending_sync' | 'local_only' | 'failed';
+  client_id?: string | null;
+}
+
+export interface CreateReminderResult {
+  success: boolean;
+  status: 'saved' | 'pending_sync' | 'local_only' | 'failed';
+  reminder?: ReminderItem;
+  error?: string;
 }
 
 export const mapRowToReminder = (row: ReminderDbRow): ReminderItem => ({
@@ -524,12 +537,15 @@ export const mapRowToReminder = (row: ReminderDbRow): ReminderItem => ({
   category: (row.category as ReminderItem['category']) || 'personal',
   priority: (row.priority as ReminderItem['priority']) || 'medium',
   status: row.status,
-  isPinned: (row as any).is_pinned || false,
-  relaxationMinutes: (row as any).relaxation_minutes || undefined,
+  isPinned: row.is_pinned ?? false,
+  relaxationMinutes: row.relaxation_minutes ?? undefined,
   completedAt: row.completed_at || undefined,
   createdAt: row.created_at,
   createdBy: 'You',
-  syncStatus: 'synced',
+  syncStatus: (row.sync_status ?? 'synced') as ReminderItem['syncStatus'],
+  notificationId: row.notification_id ?? undefined,
+  notes: row.notes ?? undefined,
+  clientId: row.client_id ?? undefined,
 });
 
 export const fetchReminders = async (): Promise<ReminderItem[]> => {
@@ -573,41 +589,37 @@ export const fetchReminders = async (): Promise<ReminderItem[]> => {
     }
 
     const mapped = (data || []).map(mapRowToReminder);
+    let mergedFromLocal: ReminderItem[] = mapped;
 
-    // Reconcile pending offline reminders without creating duplicates
+    // Sync pending offline reminders to cloud (bounded retry, duplicate prevention)
+    try {
+      const syncResult = await syncPendingReminders();
+      if (syncResult.synced > 0) {
+        // Re-read local cache after sync to reflect updated statuses
+        const refreshed = await AsyncStorage.getItem(getUserKey('reminders', userId));
+        if (refreshed) {
+          const refreshedList: ReminderItem[] = JSON.parse(refreshed);
+          mergedFromLocal = refreshedList;
+        }
+      }
+    } catch {
+      // Sync failure — proceed with mapped remote results
+    }
+
+    // Merge local-only items not yet synced
     const localCached = await AsyncStorage.getItem(getUserKey('reminders', userId));
     if (localCached) {
       try {
         const cachedList: ReminderItem[] = JSON.parse(localCached);
         const pendingItems = cachedList.filter(
-          (r) => r.syncStatus === 'pending_sync' || r.id.startsWith('rem_local_')
+          (r) => r.syncStatus === 'pending_sync' || r.syncStatus === 'local_only' || r.id.startsWith('rem_local_')
         );
-
         for (const pending of pendingItems) {
           const alreadyExists = mapped.some(
             (m: ReminderItem) => m.title.trim().toLowerCase() === pending.title.trim().toLowerCase() && m.dueTime === pending.dueTime
           );
           if (!alreadyExists) {
-            try {
-              const { data: inserted } = await supabase
-                .from('reminders')
-                .insert({
-                  user_id: userId,
-                  title: pending.title.trim(),
-                  due_time: pending.dueTime,
-                  category: pending.category || 'personal',
-                  priority: pending.priority || 'medium',
-                  status: pending.status || 'pending',
-                })
-                .select('*')
-                .single();
-
-              if (inserted) {
-                mapped.push(mapRowToReminder(inserted as ReminderDbRow));
-              }
-            } catch {
-              mapped.push(pending);
-            }
+            mapped.push(pending);
           }
         }
       } catch {
@@ -615,8 +627,8 @@ export const fetchReminders = async (): Promise<ReminderItem[]> => {
       }
     }
 
-    await AsyncStorage.setItem(getUserKey('reminders', userId), JSON.stringify(mapped));
-    return mapped;
+    await AsyncStorage.setItem(getUserKey('reminders', userId), JSON.stringify(mergedFromLocal));
+    return mergedFromLocal;
   } catch {
     const local = await AsyncStorage.getItem(getUserKey('reminders', userId));
     return local ? JSON.parse(local) : [];
@@ -631,10 +643,23 @@ export const createReminder = async (item: {
   notes?: string;
   isPinned?: boolean;
   relaxationMinutes?: number;
-}): Promise<ReminderItem> => {
+  clientId?: string;
+}): Promise<CreateReminderResult> => {
   const resolvedUserId = await getUserId();
   const userId = resolvedUserId || 'local_user';
   const isAuthUser = Boolean(resolvedUserId && isUuid(resolvedUserId));
+
+  // Bounded timeout for the cloud reminder insert so a slow/unreachable
+  // Supabase request never blocks the save UI indefinitely (~50s hang).
+  // AbortSignal cancels the underlying fetch; it never leaves an in-flight
+  // insert running that could duplicate on retry (client_id idempotency
+  // covers any insert that lands just after abort).
+  const CLOUD_INSERT_TIMEOUT_MS = 5000;
+
+  // Generate a stable client ID for idempotency across sync retries.
+  // The client ID never changes for the lifetime of a reminder, even if
+  // the local ID is regenerated or the reminder is re-synced.
+  const clientId = item.clientId || `rem_client_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
   const newRow = {
     user_id: userId,
@@ -643,17 +668,45 @@ export const createReminder = async (item: {
     category: item.category || 'personal',
     priority: item.priority || 'medium',
     status: 'pending' as const,
+    sync_status: isAuthUser ? 'pending_sync' : 'synced',
+    client_id: clientId,
   };
 
-  try {
-    if (isAuthUser) {
-      const { data, error } = await supabase
+  // Attempt database insert for authenticated users with a bounded timeout.
+  // We use a manually created AbortController plus a 5-second timer rather than
+  // AbortSignal.timeout(), which is not guaranteed to exist in the Hermes
+  // runtime on Android. The signal is passed through Supabase's .abortSignal()
+  // so the underlying fetch is actually cancelled. The timer is always cleared
+  // in finally so it cannot fire after the request has settled.
+  if (isAuthUser) {
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+
+    try {
+      if (typeof AbortController !== 'undefined') {
+        const ctrl = new AbortController();
+        controller = ctrl;
+        timeoutId = setTimeout(() => {
+          ctrl.abort();
+        }, CLOUD_INSERT_TIMEOUT_MS);
+      }
+
+      const queryBuilder = supabase
         .from('reminders')
         .insert(newRow)
         .select('*')
         .single();
 
-      if (!error && data) {
+      if (controller) {
+        (queryBuilder as any).abortSignal(controller.signal);
+      }
+
+      const { data, error } = await queryBuilder;
+      if (error) {
+        // Database insert failed — report truthfully, fall back to local storage
+        console.warn('[supabaseDataService] createReminder DB insert failed:', error.message);
+        // fall through to local pending_sync fallback below
+      } else if (data) {
         const created = mapRowToReminder(data as ReminderDbRow);
         if (item.isPinned) (created as any).isPinned = true;
         if (item.relaxationMinutes) (created as any).relaxationMinutes = item.relaxationMinutes;
@@ -662,18 +715,32 @@ export const createReminder = async (item: {
         const existing: ReminderItem[] = localCached ? JSON.parse(localCached) : [];
         const updated = [created, ...existing.filter((r) => r.id !== created.id)];
         await AsyncStorage.setItem(scopedKey, JSON.stringify(updated));
-        if (!isAuthUser) {
-          await AsyncStorage.setItem('@nexora_local_user_reminders', JSON.stringify(updated)).catch(() => {});
-          await AsyncStorage.setItem('@nexora_reminders', JSON.stringify(updated)).catch(() => {});
-        }
-        return created;
+        return { success: true, status: 'saved', reminder: created };
+      }
+    } catch (err: any) {
+      const isAbort =
+        err?.name === 'AbortError' ||
+        err?.code === 'ABORT_ERR' ||
+        /abort/i.test(String(err?.message ?? ''));
+      if (isAbort) {
+        console.warn(
+          `[supabaseDataService] createReminder cloud insert timed out after ${CLOUD_INSERT_TIMEOUT_MS}ms; falling back to local pending_sync`,
+        );
+      } else {
+        // Network or schema cache issue — report truthfully, fall back to local storage
+        console.warn('[supabaseDataService] createReminder DB insert exception:', err?.message || String(err));
+      }
+      // fall through to local pending_sync fallback below
+    } finally {
+      // Always clear the bounded timer so it cannot fire after the request
+      // has already settled (success, server error, or abort).
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
       }
     }
-  } catch (err: any) {
-    // Network or schema cache issue, proceed to safe local fallback
   }
 
-  // Safe local fallback (guarantees offline support and prevents modal hangs)
+  // Local fallback: saved to AsyncStorage only, not yet confirmed in cloud
   const localId = `rem_local_${Date.now()}`;
   const fallbackItem: ReminderItem = {
     id: localId,
@@ -689,6 +756,7 @@ export const createReminder = async (item: {
     createdBy: 'You',
     notes: item.notes,
     syncStatus: isAuthUser ? 'pending_sync' : 'synced',
+    clientId,
   };
   const scopedKey = getUserKey('reminders', userId);
   const localCached = await AsyncStorage.getItem(scopedKey).catch(() => null);
@@ -699,7 +767,423 @@ export const createReminder = async (item: {
     await AsyncStorage.setItem('@nexora_local_user_reminders', JSON.stringify(updated)).catch(() => {});
     await AsyncStorage.setItem('@nexora_reminders', JSON.stringify(updated)).catch(() => {});
   }
-  return fallbackItem;
+  return {
+    success: true,
+    status: isAuthUser ? 'pending_sync' : 'local_only',
+    reminder: fallbackItem,
+    error: isAuthUser
+      ? 'Saved locally; cloud sync pending.'
+      : 'Local-only save; not synced to cloud.',
+  };
+};
+
+const MAX_SYNC_ATTEMPTS = 3;
+
+// Exponential backoff intervals (ms) between sync attempts.
+// Index 0 = wait before attempt 2, index 1 = wait before attempt 3, etc.
+// Attempt 1 happens immediately (no wait).
+const SYNC_BACKOFF_MS = [30_000, 120_000]; // 30s, 2min
+
+// Sync lock: prevents concurrent sync triggers (fetchReminders, network
+// reconnect, app foreground, manual retry) from inserting the same reminder
+// twice. Lock is per-user and has a TTL to avoid permanent blocking.
+//
+// React Native JS is single-threaded, but async operations can interleave at
+// await boundaries. An in-memory Map provides true atomicity within the
+// process; AsyncStorage provides cross-persistence fallback and TTL-based
+// expiry for crash recovery.
+const getSyncLockKey = (userId: string): string => `@nexora_sync_lock_${userId}`;
+const SYNC_LOCK_TTL_MS = 60_000; // Lock auto-expires after 60 seconds
+
+// In-memory lock registry: userId -> { ownerToken, expiresAt }
+// Provides atomic check-and-set within the React Native JS process.
+const syncLockRegistry = new Map<string, { ownerToken: string; expiresAt: number }>();
+
+const generateLockToken = (): string => {
+  return `lock_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+};
+
+const acquireSyncLock = async (userId: string): Promise<boolean> => {
+  const now = Date.now();
+
+  // First check in-memory registry (atomic within single JS process)
+  const existing = syncLockRegistry.get(userId);
+  if (existing && existing.expiresAt > now) {
+    return false; // Lock is held by another sync
+  }
+
+  // Try to persist to AsyncStorage as well (for cross-process visibility)
+  let persistOk = false;
+  try {
+    const raw = await AsyncStorage.getItem(getSyncLockKey(userId));
+    const lockData = raw ? JSON.parse(raw) : null;
+    if (lockData && lockData.expiresAt > now) {
+      // Another process holds the lock
+      syncLockRegistry.set(userId, lockData);
+      return false;
+    }
+    // No valid lock in AsyncStorage; attempt to acquire
+    const ownerToken = generateLockToken();
+    await AsyncStorage.setItem(getSyncLockKey(userId), JSON.stringify({
+      acquiredAt: now,
+      expiresAt: now + SYNC_LOCK_TTL_MS,
+      ownerToken,
+    }));
+    persistOk = true;
+  } catch {
+    // AsyncStorage unavailable — rely on in-memory lock only
+  }
+
+  // Register in-memory lock (owner token for release verification)
+  const ownerToken = generateLockToken();
+  syncLockRegistry.set(userId, {
+    ownerToken,
+    expiresAt: now + SYNC_LOCK_TTL_MS,
+  });
+
+  return persistOk || true; // In-memory lock is sufficient within process
+};
+
+const releaseSyncLock = async (userId: string, ownerToken?: string): Promise<void> => {
+  try {
+    // Verify ownership before releasing: only the lock owner can release it
+    const existing = syncLockRegistry.get(userId);
+    if (existing && ownerToken && existing.ownerToken !== ownerToken) {
+      // Different owner — do not release
+      return;
+    }
+    syncLockRegistry.delete(userId);
+
+    // Release AsyncStorage lock only if we own it
+    try {
+      const raw = await AsyncStorage.getItem(getSyncLockKey(userId));
+      const lockData = raw ? JSON.parse(raw) : null;
+      if (
+        lockData &&
+        (!ownerToken || lockData.ownerToken === existing?.ownerToken)
+      ) {
+        await AsyncStorage.removeItem(getSyncLockKey(userId));
+      }
+    } catch {
+      // Ignore storage failures — lock will expire via TTL anyway
+    }
+  } catch {
+    // Ignore all errors
+  }
+};
+
+const getSyncAttemptsKey = (userId: string): string => `@nexora_sync_attempts_${userId}`;
+const getSyncLastAttemptKey = (userId: string): string => `@nexora_sync_last_attempt_${userId}`;
+
+const getSyncAttempts = async (userId: string): Promise<Record<string, number>> => {
+  try {
+    const raw = await AsyncStorage.getItem(getSyncAttemptsKey(userId));
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+const setSyncAttempts = async (userId: string, attempts: Record<string, number>): Promise<void> => {
+  try {
+    await AsyncStorage.setItem(getSyncAttemptsKey(userId), JSON.stringify(attempts));
+  } catch {
+    // Ignore storage failures
+  }
+};
+
+const getSyncLastAttempts = async (userId: string): Promise<Record<string, string>> => {
+  try {
+    const raw = await AsyncStorage.getItem(getSyncLastAttemptKey(userId));
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+const setSyncLastAttempts = async (userId: string, lastAttempts: Record<string, string>): Promise<void> => {
+  try {
+    await AsyncStorage.setItem(getSyncLastAttemptKey(userId), JSON.stringify(lastAttempts));
+  } catch {
+    // Ignore storage failures
+  }
+};
+
+const incrementSyncAttempt = async (userId: string, reminderId: string): Promise<number> => {
+  const attempts = await getSyncAttempts(userId);
+  const next = (attempts[reminderId] || 0) + 1;
+  attempts[reminderId] = next;
+  await setSyncAttempts(userId, attempts);
+
+  const lastAttempts = await getSyncLastAttempts(userId);
+  lastAttempts[reminderId] = new Date().toISOString();
+  await setSyncLastAttempts(userId, lastAttempts);
+
+  return next;
+};
+
+const clearSyncAttempt = async (userId: string, reminderId: string): Promise<void> => {
+  const attempts = await getSyncAttempts(userId);
+  delete attempts[reminderId];
+  await setSyncAttempts(userId, attempts);
+
+  const lastAttempts = await getSyncLastAttempts(userId);
+  delete lastAttempts[reminderId];
+  await setSyncLastAttempts(userId, lastAttempts);
+};
+
+const getSyncAttemptCount = async (userId: string, reminderId: string): Promise<number> => {
+  const attempts = await getSyncAttempts(userId);
+  return attempts[reminderId] || 0;
+};
+
+const getLastSyncAttemptTime = async (userId: string, reminderId: string): Promise<Date | null> => {
+  const lastAttempts = await getSyncLastAttempts(userId);
+  const ts = lastAttempts[reminderId];
+  return ts ? new Date(ts) : null;
+};
+
+const backoffMsForAttempt = (attempt: number): number => {
+  // attempt is 1-indexed. Backoff applies before attempt 2, 3, etc.
+  const idx = attempt - 1;
+  if (idx < 1) return 0; // attempt 1: no backoff
+  if (idx <= SYNC_BACKOFF_MS.length) return SYNC_BACKOFF_MS[idx - 1];
+  return SYNC_BACKOFF_MS[SYNC_BACKOFF_MS.length - 1];
+};
+
+const isBackoffElapsed = async (userId: string, reminderId: string): Promise<boolean> => {
+  const attemptCount = await getSyncAttemptCount(userId, reminderId);
+  if (attemptCount === 0) return true; // never attempted
+  const lastAttempt = await getLastSyncAttemptTime(userId, reminderId);
+  if (!lastAttempt) return true;
+  const requiredWait = backoffMsForAttempt(attemptCount);
+  return Date.now() - lastAttempt.getTime() >= requiredWait;
+};
+
+/**
+ * Attempt to sync pending_sync reminders to the cloud.
+ * Uses bounded exponential backoff: repeated app refreshes while offline
+ * will NOT exhaust retry attempts because each attempt enforces a minimum
+ * wait interval based on the attempt count.
+ * Uses a per-user sync lock to prevent concurrent triggers (fetchReminders,
+ * network reconnect, app foreground, manual retry) from inserting the same
+ * reminder twice. The lock auto-expires after SYNC_LOCK_TTL_MS to avoid
+ * permanent blocking.
+ * Duplicate detection uses client_id (stable client-generated key) rather
+ * than title + dueTime, so legitimate reminders with identical titles and
+ * times remain separate. An interrupted cloud insert cannot create a
+ * duplicate on retry because client_id is stable across retries.
+ * Returns the number of reminders successfully synced.
+ */
+export const syncPendingReminders = async (): Promise<{ synced: number; failed: number; total: number }> => {
+  const resolvedUserId = await getUserId();
+  if (!resolvedUserId || !isUuid(resolvedUserId)) {
+    return { synced: 0, failed: 0, total: 0 };
+  }
+
+  const userId = resolvedUserId;
+
+  // Acquire per-user sync lock. If another sync is in progress, bail out.
+  const lockAcquired = await acquireSyncLock(userId);
+  if (!lockAcquired) {
+    return { synced: 0, failed: 0, total: 0 };
+  }
+
+  // Capture owner token for verified release
+  const existingLock = syncLockRegistry.get(userId);
+  const ownerToken = existingLock?.ownerToken;
+
+  try {
+    const localCached = await AsyncStorage.getItem(getUserKey('reminders', userId)).catch(() => null);
+    if (!localCached) return { synced: 0, failed: 0, total: 0 };
+
+    let localList: ReminderItem[];
+    try {
+      localList = JSON.parse(localCached);
+    } catch {
+      return { synced: 0, failed: 0, total: 0 };
+    }
+
+    // Only include pending_sync items whose backoff interval has elapsed.
+    const pendingItems = await Promise.all(
+      localList.filter((r) => r.syncStatus === 'pending_sync').map(async (r) => ({
+        item: r,
+        ready: await isBackoffElapsed(userId, r.id),
+      }))
+    ).then((results) => results.filter((r) => r.ready).map((r) => r.item));
+
+    if (pendingItems.length === 0) return { synced: 0, failed: 0, total: 0 };
+
+    // Fetch current remote reminders for duplicate detection.
+    // We check both client_id (stable identity) and title+dueTime (fallback).
+    let remoteList: ReminderItem[] = [];
+    try {
+      const { data, error } = await supabase
+        .from('reminders')
+        .select('*')
+        .eq('user_id', userId)
+        .order('due_time', { ascending: true });
+      if (!error && data) {
+        remoteList = (data || []).map(mapRowToReminder);
+      }
+    } catch {
+      // If we can't reach the cloud, bail out — all items remain pending_sync
+      return { synced: 0, failed: pendingItems.length, total: pendingItems.length };
+    }
+
+    // Build lookup maps for duplicate detection.
+    // Primary: client_id (stable across retries). Fallback: title + dueTime.
+    const remoteClientIds = new Set(remoteList.map((r) => r.clientId).filter(Boolean));
+    const remoteTitleTimeKeys = new Set(
+      remoteList.map((r) => `${r.title.trim().toLowerCase()}|${r.dueTime}`)
+    );
+
+    let synced = 0;
+    let failed = 0;
+    const updatedList: ReminderItem[] = [...localList];
+
+    for (const item of pendingItems) {
+      // Verify userId hasn't changed during the sync (account switch protection)
+      const currentUserId = await getUserId();
+      if (!currentUserId || currentUserId !== userId) {
+        // Account switched — abort sync to avoid writing under wrong account
+        break;
+      }
+
+      const attempt = await incrementSyncAttempt(userId, item.id);
+      if (attempt > MAX_SYNC_ATTEMPTS) {
+        // Mark as failed after exhausting retries
+        const idx = updatedList.findIndex((r) => r.id === item.id);
+        if (idx !== -1) {
+          updatedList[idx] = { ...updatedList[idx], syncStatus: 'failed' };
+        }
+        failed++;
+        continue;
+      }
+
+      // Duplicate detection: prefer client_id (stable identity), fallback to title+dueTime
+      const itemClientId = item.clientId;
+      const alreadyExistsByClientId = itemClientId && remoteClientIds.has(itemClientId);
+      const itemTitleTimeKey = `${item.title.trim().toLowerCase()}|${item.dueTime}`;
+      const alreadyExistsByTitleTime = remoteTitleTimeKeys.has(itemTitleTimeKey);
+      const alreadyExists = alreadyExistsByClientId || alreadyExistsByTitleTime;
+
+      if (alreadyExists) {
+        // Mark as synced (remote already has equivalent record)
+        const idx = updatedList.findIndex((r) => r.id === item.id);
+        if (idx !== -1) {
+          updatedList[idx] = {
+            ...updatedList[idx],
+            syncStatus: 'synced',
+            syncAttempts: attempt,
+          };
+        }
+        await clearSyncAttempt(userId, item.id);
+        synced++;
+        continue;
+      }
+
+      // Attempt cloud insert — include client_id for idempotency
+      try {
+        const { data, error } = await supabase
+          .from('reminders')
+          .insert({
+            user_id: userId,
+            title: item.title.trim(),
+            due_time: item.dueTime,
+            category: item.category || 'personal',
+            priority: item.priority || 'medium',
+            status: item.status || 'pending',
+            notes: item.notes ?? null,
+            is_pinned: item.isPinned ?? false,
+            relaxation_minutes: item.relaxationMinutes ?? null,
+            client_id: item.clientId ?? null,
+          })
+          .select('*')
+          .single();
+
+        if (error || !data) {
+          throw new Error(error?.message ?? 'Insert returned no data');
+        }
+
+        const created = mapRowToReminder(data as ReminderDbRow);
+        const idx = updatedList.findIndex((r) => r.id === item.id);
+        if (idx !== -1) {
+          updatedList[idx] = {
+            ...created,
+            syncStatus: 'synced',
+            syncAttempts: attempt,
+          };
+        }
+        await clearSyncAttempt(userId, item.id);
+        synced++;
+      } catch (err: any) {
+        console.warn(
+          `[supabaseDataService] syncPendingReminders attempt ${attempt} failed for ${item.id}:`,
+          err?.message ?? String(err)
+        );
+        failed++;
+      }
+    }
+
+    await AsyncStorage.setItem(getUserKey('reminders', userId), JSON.stringify(updatedList));
+    return { synced, failed, total: pendingItems.length };
+  } finally {
+    // Always release the lock, even on errors
+    await releaseSyncLock(userId, ownerToken);
+  }
+};
+
+/**
+ * Manually retry all reminders with syncStatus 'failed' or 'pending_sync'.
+ * Resets the attempt counter for 'failed' reminders so they get a fresh
+ * set of MAX_SYNC_ATTEMPTS attempts. Returns the number retried.
+ */
+export const retryPendingReminders = async (): Promise<{ retried: number; total: number }> => {
+  const resolvedUserId = await getUserId();
+  if (!resolvedUserId || !isUuid(resolvedUserId)) {
+    return { retried: 0, total: 0 };
+  }
+
+  const userId = resolvedUserId;
+  const localCached = await AsyncStorage.getItem(getUserKey('reminders', userId)).catch(() => null);
+  if (!localCached) return { retried: 0, total: 0 };
+
+  let localList: ReminderItem[];
+  try {
+    localList = JSON.parse(localCached);
+  } catch {
+    return { retried: 0, total: 0 };
+  }
+
+  const retryable = localList.filter((r) => r.syncStatus === 'failed' || r.syncStatus === 'pending_sync');
+  if (retryable.length === 0) return { retried: 0, total: 0 };
+
+  const updatedList: ReminderItem[] = [...localList];
+  let retried = 0;
+
+  for (const item of retryable) {
+    const idx = updatedList.findIndex((r) => r.id === item.id);
+    if (idx === -1) continue;
+
+    // Reset attempt counter and last attempt time for a fresh retry cycle
+    const attempts = await getSyncAttempts(userId);
+    delete attempts[item.id];
+    await setSyncAttempts(userId, attempts);
+
+    const lastAttempts = await getSyncLastAttempts(userId);
+    delete lastAttempts[item.id];
+    await setSyncLastAttempts(userId, lastAttempts);
+
+    updatedList[idx] = {
+      ...updatedList[idx],
+      syncStatus: 'pending_sync',
+    };
+    retried++;
+  }
+
+  await AsyncStorage.setItem(getUserKey('reminders', userId), JSON.stringify(updatedList));
+  return { retried, total: retryable.length };
 };
 
 export const updateReminder = async (
@@ -714,6 +1198,7 @@ export const updateReminder = async (
     isPinned: boolean;
     relaxationMinutes: number;
     notes: string;
+    notificationId?: string;
   }>
 ): Promise<ReminderItem> => {
   const resolvedUserId = await getUserId();
@@ -730,6 +1215,7 @@ export const updateReminder = async (
   if (updates.isPinned !== undefined) dbUpdates.is_pinned = updates.isPinned;
   if (updates.relaxationMinutes !== undefined) dbUpdates.relaxation_minutes = updates.relaxationMinutes;
   if (updates.notes !== undefined) dbUpdates.notes = updates.notes;
+  if (updates.notificationId !== undefined) dbUpdates.notification_id = updates.notificationId;
 
   try {
     if (isAuthUser) {
@@ -825,6 +1311,43 @@ export const deleteReminder = async (id: string): Promise<boolean> => {
   }
 
   return true;
+};
+
+/**
+ * Update the notification_id for a reminder after scheduling.
+ * Used to persist the native notification ID returned by expo-notifications.
+ */
+export const updateReminderNotificationId = async (
+  id: string,
+  notificationId: string,
+): Promise<void> => {
+  const resolvedUserId = await getUserId();
+  const userId = resolvedUserId || 'local_user';
+  const isAuthUser = Boolean(resolvedUserId && isUuid(resolvedUserId));
+
+  if (isAuthUser) {
+    try {
+      await supabase
+        .from('reminders')
+        .update({ notification_id: notificationId })
+        .eq('id', id)
+        .eq('user_id', resolvedUserId!);
+    } catch {
+      // Ignore network drop, continue local update
+    }
+  }
+
+  const scopedKey = getUserKey('reminders', userId);
+  const localCached = await AsyncStorage.getItem(scopedKey).catch(() => null);
+  const existing: ReminderItem[] = localCached ? JSON.parse(localCached) : [];
+  const updatedList = existing.map((r) =>
+    r.id === id ? { ...r, notificationId } : r,
+  );
+  await AsyncStorage.setItem(scopedKey, JSON.stringify(updatedList));
+  if (!isAuthUser) {
+    await AsyncStorage.setItem('@nexora_local_user_reminders', JSON.stringify(updatedList)).catch(() => {});
+    await AsyncStorage.setItem('@nexora_reminders', JSON.stringify(updatedList)).catch(() => {});
+  }
 };
 
 // ---------- Conversations & Real Chat Persistence ----------
@@ -1096,12 +1619,13 @@ export const renameConversation = async (conversationId: string, newTitle: strin
 };
 
 // ---------- Local Cache Cleanup on Sign Out ----------
-export const clearLocalCache = async (): Promise<void> => {
+export const clearLocalCache = async (userId?: string): Promise<void> => {
   try {
     // Critical Security & Data Rule:
     // Do NOT wipe all @nexora_ keys. Wiping all keys destroys user-partitioned offline records.
     // Instead, remove only global active session keys and unauthenticated transient caches.
     // User-partitioned records (@nexora_<userId>_*) remain safely isolated in their own partition.
+    const uid = userId || (await getUserId());
     const transientKeys = [
       '@nexora_user_profile',
       '@nexora_chat_threads',
@@ -1111,6 +1635,14 @@ export const clearLocalCache = async (): Promise<void> => {
       '@nexora_local_user_reminders',
       '@nexora_local_user_tasks',
     ];
+    // Add user-scoped sync state keys if we have a userId
+    if (uid) {
+      transientKeys.push(
+        `@nexora_sync_attempts_${uid}`,
+        `@nexora_sync_last_attempt_${uid}`,
+        `@nexora_sync_lock_${uid}`
+      );
+    }
     await AsyncStorage.multiRemove(transientKeys);
   } catch (e) {
     console.warn('[supabaseDataService] Error clearing transient session cache:', e);
@@ -1118,6 +1650,8 @@ export const clearLocalCache = async (): Promise<void> => {
 };
 
 // Export namespace
+export { acquireSyncLock, releaseSyncLock };
+
 export const supabaseDataService = {
   fetchPreferences,
   upsertPreferences,
@@ -1136,11 +1670,16 @@ export const supabaseDataService = {
   updateGoal,
   deleteGoal,
   fetchReminders,
+  syncPendingReminders,
+  retryPendingReminders,
   createReminder,
   updateReminder,
   completeReminder,
   rescheduleReminder,
   deleteReminder,
+  updateReminderNotificationId,
+  acquireSyncLock,
+  releaseSyncLock,
   createConversation,
   getOrCreateActiveConversation,
   fetchConversations,

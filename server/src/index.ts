@@ -13,6 +13,175 @@ import { mcpStore, validateProductionStorageConfiguration } from './storage';
 import { verifyRequestIdentity } from './auth';
 import { validateVaultKeyConfiguration } from './crypto';
 
+// --------------------------------------------------------------------------
+// JSON Schema validation for MCP tool arguments
+// Rejects invalid JSON, missing required fields, unexpected fields,
+// wrong types, invalid enums, and oversized arguments.
+// Unsupported security-relevant schema constraints are rejected, not silently
+// skipped. Missing `type` is inferred from presence of `properties`/`required`.
+// --------------------------------------------------------------------------
+const MAX_TOOL_ARG_SIZE = 4096; // max bytes per tool arguments string
+
+// Schema keywords that are security-relevant but NOT supported by this validator.
+// If any registered tool schema uses these, validation fails closed.
+const UNSUPPORTED_SCHEMA_KEYWORDS = [
+  'oneOf', 'anyOf', 'allOf', 'not',
+  'pattern', 'format',
+  'minItems', 'minProperties', 'maxProperties',
+  'propertyNames', 'contains',
+];
+
+function validateJsonType(value: any, schemaType: string): boolean {
+  switch (schemaType) {
+    case "string": return typeof value === "string";
+    case "number": return typeof value === "number" && !isNaN(value);
+    case "integer": return Number.isInteger(value);
+    case "boolean": return typeof value === "boolean";
+    case "array": return Array.isArray(value);
+    case "object": return typeof value === "object" && value !== null && !Array.isArray(value);
+    case "null": return value === null;
+    default: return true;
+  }
+}
+
+function inferSchemaType(schema: any): string | undefined {
+  if (schema.type) return schema.type;
+  // Infer object type from presence of properties or required
+  if (schema.properties || schema.required) return "object";
+  if (schema.items) return "array";
+  if (schema.enum) return undefined; // enum alone doesn't imply a type
+  return undefined;
+}
+
+function validateAgainstSchema(
+  params: any,
+  schema: any,
+  path: string = "",
+  errors: string[] = []
+): string[] {
+  if (!schema || typeof schema !== "object") return errors;
+
+  // Reject unsupported security-relevant schema keywords — fail closed
+  for (const kw of UNSUPPORTED_SCHEMA_KEYWORDS) {
+    if (kw in schema) {
+      errors.push(`${path || "root"}: unsupported schema constraint "${kw}"`);
+    }
+  }
+
+  // additionalProperties as an object schema is unsupported; boolean false is handled below
+  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties === "object") {
+    errors.push(`${path || "root"}: additionalProperties as object schema is unsupported`);
+  }
+
+  const schemaType = inferSchemaType(schema);
+  if (schemaType && !validateJsonType(params, schemaType)) {
+    errors.push(`${path || "root"}: expected type ${schemaType}, got ${typeof params}`);
+    return errors;
+  }
+
+  // Enum validation (type-agnostic)
+  if (schema.enum && Array.isArray(schema.enum) && !schema.enum.includes(params)) {
+    errors.push(`${path || "root"}: value "${params}" not in enum ${JSON.stringify(schema.enum)}`);
+  }
+
+  // String constraints
+  if (schemaType === "string" && typeof params === "string") {
+    if (schema.minLength !== undefined && params.length < schema.minLength) {
+      errors.push(`${path || "root"}: string too short (min ${schema.minLength})`);
+    }
+    if (schema.maxLength !== undefined && params.length > schema.maxLength) {
+      errors.push(`${path || "root"}: string too long (max ${schema.maxLength})`);
+    }
+  }
+
+  // Number constraints
+  if ((schemaType === "number" || schemaType === "integer") && typeof params === "number") {
+    if (schema.minimum !== undefined && params < schema.minimum) {
+      errors.push(`${path || "root"}: value below minimum ${schema.minimum}`);
+    }
+    if (schema.maximum !== undefined && params > schema.maximum) {
+      errors.push(`${path || "root"}: value above maximum ${schema.maximum}`);
+    }
+  }
+
+  // Object validation — runs whenever inferred/declared type is object
+  if (schemaType === "object" && typeof params === "object" && params !== null && !Array.isArray(params)) {
+    const properties = schema.properties || {};
+    const required = schema.required || [];
+
+    // Required fields
+    for (const req of required) {
+      if (!(req in params)) {
+        errors.push(`${path || "root"}: missing required field "${req}"`);
+      }
+    }
+
+    // No unexpected fields when additionalProperties is explicitly false
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(params)) {
+        if (!(key in properties)) {
+          errors.push(`${path || "root"}: unexpected field "${key}"`);
+        }
+      }
+    }
+
+    // Validate each known property recursively
+    for (const [key, propSchema] of Object.entries(properties)) {
+      if (key in params) {
+        validateAgainstSchema(params[key], propSchema, `${path || "root"}.${key}`, errors);
+      }
+    }
+  }
+
+  // Array validation
+  if (schemaType === "array" && Array.isArray(params)) {
+    const itemSchema = schema.items;
+    if (itemSchema) {
+      for (let i = 0; i < params.length; i++) {
+        validateAgainstSchema(params[i], itemSchema, `${path || "root"}[${i}]`, errors);
+      }
+    }
+    if (schema.maxItems !== undefined && params.length > schema.maxItems) {
+      errors.push(`${path || "root"}: too many items (max ${schema.maxItems})`);
+    }
+  }
+
+  return errors;
+}
+
+function validateToolArgs(toolName: string, rawArgs: any, schema: any): { valid: boolean; params: any; error?: string } {
+  // Must be an object
+  if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) {
+    return { valid: false, params: {}, error: `Tool "${toolName}": arguments must be a JSON object` };
+  }
+
+  // Argument size bound
+  const argSize = new TextEncoder().encode(JSON.stringify(rawArgs)).length;
+  if (argSize > MAX_TOOL_ARG_SIZE) {
+    return { valid: false, params: {}, error: `Tool "${toolName}": arguments exceed ${MAX_TOOL_ARG_SIZE} bytes` };
+  }
+
+  // Schema validation
+  if (schema) {
+    const errors: string[] = [];
+    validateAgainstSchema(rawArgs, schema, "", errors);
+    if (errors.length > 0) {
+      return { valid: false, params: {}, error: `Tool "${toolName}": ${errors.join("; ")}` };
+    }
+  }
+
+  return { valid: true, params: rawArgs };
+}
+
+// Build tool name -> inputSchema lookup from MCP_TOOLS registry
+function buildToolSchemaMap(): Map<string, any> {
+  const map = new Map<string, any>();
+  for (const t of MCP_TOOLS) {
+    map.set(t.name, t.inputSchema ?? { type: "object", properties: {} });
+  }
+  return map;
+}
+
 // Preserve existing NODE_ENV (e.g. when run from tests)
 const initialNodeEnv = process.env.NODE_ENV;
 dotenv.config();
@@ -572,11 +741,73 @@ app.post('/api/social/messages', async (req: Request, res: Response) => {
   return res.json({ success: true, message: newMsg });
 });
 
-// --- REST DISCOVERY FOR MCP TOOLS ---
-app.get('/api/mcp/tools', (_req: Request, res: Response) => {
+// --- REST DISCOVERY FOR MCP TOOLS (Authenticated) ---
+app.get('/api/mcp/tools', async (req: Request, res: Response) => {
+  // Require Supabase JWT authentication for tool discovery
+  const authResult = await verifyRequestIdentity(req);
+  if (!authResult.authenticated || !authResult.user) {
+    return res.status(authResult.status || 401).json({
+      error: `Unauthorized: ${authResult.error || 'Authentication required for tool discovery.'}`,
+    });
+  }
+
+  const authenticatedUserId = authResult.user.id;
+
+  // Return tools authorized for the authenticated user.
+  // Public tools include full inputSchema; private tools expose only name and
+  // description — internal parameter schemas are never disclosed via discovery.
+  const authorizedTools = MCP_TOOLS.map((t) => {
+    const isPrivate = PRIVATE_TOOLS.has(t.name);
+    if (isPrivate && !authenticatedUserId) {
+      return null;
+    }
+    const toolEntry: Record<string, any> = {
+      name: t.name,
+      description: t.description ?? "",
+    };
+    // Only public tools expose their full inputSchema through discovery.
+    if (!isPrivate) {
+      toolEntry.inputSchema = t.inputSchema ?? { type: "object", properties: {} };
+    }
+    return toolEntry;
+  }).filter(Boolean);
+
   res.json({
     protocolVersion: '2024-11-05',
-    tools: MCP_TOOLS,
+    tools: authorizedTools,
+    userId: authenticatedUserId,
+  });
+});
+
+// --- INTERNAL SCHEMA RETRIEVAL (Authenticated, Edge Function only) ---
+// Returns full inputSchema for all tools the authenticated user is authorized
+// to execute. Used by the Edge Function for client-side argument validation.
+// The MCP server re-validates arguments independently at execution time.
+app.get('/api/mcp/schemas/internal', async (req: Request, res: Response) => {
+  // Require Supabase JWT authentication
+  const authResult = await verifyRequestIdentity(req);
+  if (!authResult.authenticated || !authResult.user) {
+    return res.status(authResult.status || 401).json({
+      error: `Unauthorized: ${authResult.error || 'Authentication required for schema retrieval.'}`,
+    });
+  }
+
+  const authenticatedUserId = authResult.user.id;
+
+  // Return full schemas for all tools. Authorization to *execute* private tools
+  // is enforced at /api/mcp/execute and /api/mcp/rpc; this endpoint only
+  // discloses schema metadata to authenticated callers.
+  const schemas = MCP_TOOLS.map((t) => ({
+    name: t.name,
+    description: t.description ?? "",
+    inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+    isPrivate: PRIVATE_TOOLS.has(t.name),
+  }));
+
+  res.json({
+    protocolVersion: '2024-11-05',
+    schemas,
+    userId: authenticatedUserId,
   });
 });
 
@@ -584,8 +815,14 @@ app.get('/api/mcp/tools', (_req: Request, res: Response) => {
 app.post('/api/mcp/execute', async (req: Request, res: Response) => {
   const { toolName, params } = req.body || {};
 
-  if (!toolName) {
+  if (!toolName || typeof toolName !== 'string') {
     return res.status(400).json({ error: 'Missing required field: toolName' });
+  }
+
+  // Validate tool name against registered allowlist
+  const toolSchemaMap = buildToolSchemaMap();
+  if (!toolSchemaMap.has(toolName)) {
+    return res.status(404).json({ error: `Unknown or unauthorized tool: ${toolName}` });
   }
 
   const isPrivate = PRIVATE_TOOLS.has(toolName);
@@ -609,7 +846,14 @@ app.post('/api/mcp/execute', async (req: Request, res: Response) => {
     });
   }
 
-  const result = await executeToolInternal(toolName, params, authenticatedUserId || undefined, authenticatedToken || undefined);
+  // Validate tool arguments against registered inputSchema before execution
+  const schema = toolSchemaMap.get(toolName);
+  const argValidation = validateToolArgs(toolName, params, schema);
+  if (!argValidation.valid) {
+    return res.status(400).json({ error: argValidation.error });
+  }
+
+  const result = await executeToolInternal(toolName, argValidation.params, authenticatedUserId || undefined, authenticatedToken || undefined);
   if (!result.success) {
     const isAuthError = result.error?.toLowerCase().includes('authentication required');
     return res.status(isAuthError ? 401 : 404).json(result);
@@ -676,7 +920,7 @@ export async function handleJsonRpc(body: any, userId?: string, authToken?: stri
     const toolName = params?.name;
     const toolArgs = params?.arguments || {};
 
-    if (!toolName) {
+    if (!toolName || typeof toolName !== 'string') {
       return {
         status: 400,
         body: {
@@ -687,7 +931,34 @@ export async function handleJsonRpc(body: any, userId?: string, authToken?: stri
       };
     }
 
-    const execResult = await executeToolInternal(toolName, toolArgs, userId, authToken);
+    // Validate tool name against registered allowlist
+    const toolSchemaMap = buildToolSchemaMap();
+    if (!toolSchemaMap.has(toolName)) {
+      return {
+        status: 404,
+        body: {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Unknown or unauthorized tool: ${toolName}` },
+        },
+      };
+    }
+
+    // Validate tool arguments against registered inputSchema before execution
+    const schema = toolSchemaMap.get(toolName);
+    const argValidation = validateToolArgs(toolName, toolArgs, schema);
+    if (!argValidation.valid) {
+      return {
+        status: 400,
+        body: {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: argValidation.error },
+        },
+      };
+    }
+
+    const execResult = await executeToolInternal(toolName, argValidation.params, userId, authToken);
     if (!execResult.success) {
       return {
         status: 404,
@@ -731,17 +1002,20 @@ export async function handleJsonRpc(body: any, userId?: string, authToken?: stri
 // --- STANDARD JSON-RPC 2.0 MCP PROTOCOL ENDPOINT ---
 app.post('/api/mcp/rpc', async (req: Request, res: Response) => {
   const toolName = req.body?.params?.name;
-  const isPrivate = req.body?.method === 'tools/call' && PRIVATE_TOOLS.has(toolName);
+  const method = req.body?.method;
+  const isPrivate = method === 'tools/call' && PRIVATE_TOOLS.has(toolName);
+  const isToolList = method === 'tools/list';
   let authenticatedUserId: string | null = null;
   let authenticatedToken: string | null = null;
 
-  if (isPrivate || req.headers.authorization || req.query.token) {
+  // tools/list requires authentication — never expose tool definitions publicly
+  if (isToolList || isPrivate || req.headers.authorization || req.query.token) {
     const authResult = await verifyRequestIdentity(req);
     if (!authResult.authenticated || !authResult.user) {
       return res.status(authResult.status || 401).json({
         jsonrpc: '2.0',
         id: req.body?.id || null,
-        error: { code: -32001, message: `Unauthorized: ${authResult.error || 'Authentication required for private MCP tools.'}` },
+        error: { code: -32001, message: `Unauthorized: ${authResult.error || 'Authentication required for tool discovery.'}` },
       });
     }
     authenticatedUserId = authResult.user.id;

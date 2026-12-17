@@ -20,6 +20,7 @@ import { SpeechService } from '../services/voice/speechService';
 import { supabase } from '../services/auth/supabaseClient';
 import { AIBrain } from '../services/ai/aiBrain';
 import { supabaseDataService } from '../services/backend/supabaseDataService';
+import { ReminderService } from '../services/reminders/reminderService';
 import type { ScreenNavProp } from '../types/navigation';
 import type { AvatarState } from '../config/constants';
 
@@ -223,12 +224,38 @@ export const LiveVoiceScreen: React.FC<LiveVoiceScreenProps> = ({
         convoId
       );
 
+      // 5b. Verify reminder persistence before confirming via voice.
+      // Uses the same shared ReminderService.verifyReminderPersistence as the
+      // chat flow (AppContext.sendMessage) — no separate reminder business
+      // logic for Voice.
+      let voiceConfirmation = '';
+      if (brainResult.reminderCreated) {
+        const verification =
+          await ReminderService.verifyReminderPersistence(
+            brainResult.reminderCreated
+          );
+        const reminder = verification.reminder;
+
+        if (verification.saved && reminder) {
+          const dueTime = new Date(reminder.dueTime);
+          voiceConfirmation = `\n\n✅ Reminder saved: ${reminder.title} at ${dueTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Saved in My Day → Today's Reminders.`;
+        } else if (verification.status === 'pending_sync') {
+          voiceConfirmation = '\n\n⏳ Reminder is waiting to sync to the cloud.';
+        } else if (verification.status === 'local_only') {
+          voiceConfirmation = '\n\n⏳ Reminder is saved locally only — not synced to cloud.';
+        } else if (verification.status === 'verification_failed') {
+          voiceConfirmation = '\n\n⚠️ Reminder was saved but could not be verified in your reminders list.';
+        } else {
+          voiceConfirmation = `\n\n❌ ${brainResult.reminderCreated.error || 'I couldn\'t save your reminder. Please try again.'}`;
+        }
+      }
+
       // 6. Persist Assistant Response
       try {
         await supabaseDataService.saveConversationMessage(
           convoId,
           'assistant',
-          brainResult.aiResponseText,
+          brainResult.aiResponseText + voiceConfirmation,
           brainResult.toolResult,
           {
             robotReaction: brainResult.robotReaction,
@@ -243,9 +270,9 @@ export const LiveVoiceScreen: React.FC<LiveVoiceScreenProps> = ({
       // Release processing lock so user can barge-in and tap mic at any time
       isProcessingRef.current = false;
       setVoiceState('responding');
-      setCaptionText(brainResult.aiResponseText);
+      setCaptionText(brainResult.aiResponseText + voiceConfirmation);
 
-      await SpeechService.speak(brainResult.aiResponseText, {
+      await SpeechService.speak(brainResult.aiResponseText + voiceConfirmation, {
         rate: preferences.speechRate,
         pitch: preferences.speechPitch,
         onStart: () => {

@@ -17,7 +17,7 @@ import * as Notifications from 'expo-notifications';
 import { supabase } from './auth/supabaseClient';
 import { StorageService, type TaskItem } from './storage';
 import { ReminderService, type ReminderItem } from './reminders/reminderService';
-import { supabaseDataService } from './backend/supabaseDataService';
+import { supabaseDataService, type CreateReminderResult } from './backend/supabaseDataService';
 
 const RESET_FLAG_KEY = '@nexora_reset_done_oct21_v2';
 
@@ -171,7 +171,7 @@ export const DataResetService = {
 
     let createdReminder: ReminderItem | null = null;
     try {
-      createdReminder = await withTimeout(
+      const saveResult = await withTimeout(
         ReminderService.createReminder(
           'Review NEXORA AI',
           today6pm.toISOString(),
@@ -181,7 +181,8 @@ export const DataResetService = {
         ),
         2500,
         null
-      );
+      ) as CreateReminderResult | null;
+      createdReminder = saveResult?.reminder ?? null;
 
       if (!createdReminder) {
         createdReminder = {

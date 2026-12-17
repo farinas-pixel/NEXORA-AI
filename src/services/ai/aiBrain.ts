@@ -27,6 +27,7 @@ import {
   ReminderService,
   ReminderItem,
 } from '../reminders/reminderService';
+import { CreateReminderResult } from '../backend/supabaseDataService';
 import {
   ToolManager,
   ToolExecutionResult,
@@ -93,7 +94,7 @@ export interface BrainProcessingResult {
   visualEnvironment: VisualEnvironment;
   aiResponseText: string;
   toolResult?: ToolExecutionResult;
-  reminderCreated?: ReminderItem;
+  reminderCreated?: CreateReminderResult;
   memoryRetrieved?: StoredMemory[];
   safetyConfirmationRequired?: {
     actionType: string;
@@ -188,11 +189,33 @@ export const AIBrain = {
     }
 
     // ---------------------------------------------------------
+    // 4. AUTHENTICATION (verified before any reminder is saved)
+    // ---------------------------------------------------------
+    //
+    // The authenticated user's identity MUST be verified before any
+    // reminder is persisted. ReminderService.createReminder resolves the
+    // user from the live Supabase session internally; this gate ensures we
+    // never write a reminder (even as local_only) for an unauthenticated user.
+
+    const { data: sessionData } = await supabase.auth.getSession();
+    let userId = sessionData?.session?.user?.id;
+
+    if (!userId) {
+      const { data: userData, error: userError } = await supabase.auth.getUser();
+      if (userError || !userData?.user?.id) {
+        throw new Error(
+          'NEXORA requires an authenticated user before using the AI Brain.'
+        );
+      }
+      userId = userData.user.id;
+    }
+
+    // ---------------------------------------------------------
     // 5. TOOL / REMINDER PROCESSING
     // ---------------------------------------------------------
 
     let toolResult: ToolExecutionResult | undefined;
-    let reminderCreated: ReminderItem | undefined;
+    let reminderCreated: CreateReminderResult | undefined;
 
     let safetyConfirmationRequired:
       BrainProcessingResult['safetyConfirmationRequired'];
@@ -200,19 +223,20 @@ export const AIBrain = {
     const isTanglishReminder =
       lower.includes('reminder podu') ||
       lower.includes('reminder vey') ||
-      (lower.includes('naalaiku') &&
-        lower.includes('reminder'));
+      lower.includes('remind pannu') ||
+      lower.includes('reminder pannu') ||
+      (lower.includes('naalaiku') && lower.includes('reminder'));
 
     const isHindiReminder =
       lower.includes('reminder lagao') ||
       lower.includes('yaad dilao') ||
-      (lower.includes('kal') &&
-        lower.includes('reminder'));
+      (lower.includes('kal') && lower.includes('reminder'));
 
     const isEnglishReminder =
-      lower.startsWith('remind me to') ||
+      lower.startsWith('remind me') ||
       lower.startsWith('create reminder') ||
-      lower.includes('set reminder for');
+      lower.includes('set reminder for') ||
+      lower.includes('set a reminder');
 
     if (
       isTanglishReminder ||
@@ -226,39 +250,62 @@ export const AIBrain = {
         );
 
       try {
-        reminderCreated =
-          await ReminderService.createReminder(
-            parsed.title,
-            parsed.dueTime,
-            parsed.category,
-            'high',
-            {
-              notes:
-                `Created via ${detectedLanguage} ` +
-                `voice/text parsing`,
-            }
-          );
+        const saveResult = await ReminderService.createReminder(
+          parsed.title,
+          parsed.dueTime,
+          parsed.category,
+          'high',
+          {
+            notes:
+              `Created via ${detectedLanguage} ` +
+              `voice/text parsing`,
+          }
+        );
 
-        const isOffline = reminderCreated.syncStatus === 'pending_sync';
-        const formattedTime = new Date(reminderCreated.dueTime).toLocaleString([], {
-          dateStyle: 'short',
-          timeStyle: 'short',
-        });
-        const outputMsg = isOffline
-          ? `Reminder saved locally (offline, pending sync): "${reminderCreated.title}" for ${formattedTime}.`
-          : `Scheduled reminder: "${reminderCreated.title}" for ${formattedTime}.`;
+        reminderCreated = saveResult;
+        const reminder = saveResult.reminder;
 
-        toolResult = {
-          toolName: 'create_reminder',
-          success: true,
-          output: outputMsg,
-          data: reminderCreated,
-        };
+        if (!saveResult.success || !reminder) {
+          toolResult = {
+            toolName: 'create_reminder',
+            success: false,
+            status: 'failed',
+            output: saveResult.error
+              ? `Failed to save reminder: ${saveResult.error}`
+              : 'Failed to save reminder to database.',
+          };
+        } else if (saveResult.status === 'pending_sync' || saveResult.status === 'local_only') {
+          const formattedTime = new Date(reminder.dueTime).toLocaleString([], {
+            dateStyle: 'short',
+            timeStyle: 'short',
+          });
+          const isLocalOnly = saveResult.status === 'local_only';
+          toolResult = {
+            toolName: 'create_reminder',
+            success: true,
+            status: saveResult.status,
+            output: `Reminder saved locally (${isLocalOnly ? 'local-only' : 'offline, pending sync'}): "${reminder.title}" for ${formattedTime}.${isLocalOnly ? ' Not synced to cloud.' : ' It will sync to the cloud when connectivity is restored.'}`,
+            data: reminder,
+          };
+        } else {
+          const formattedTime = new Date(reminder.dueTime).toLocaleString([], {
+            dateStyle: 'short',
+            timeStyle: 'short',
+          });
+          toolResult = {
+            toolName: 'create_reminder',
+            success: true,
+            status: 'saved',
+            output: `Scheduled reminder: "${reminder.title}" for ${formattedTime}.`,
+            data: reminder,
+          };
+        }
       } catch (remErr: any) {
         reminderCreated = undefined;
         toolResult = {
           toolName: 'create_reminder',
           success: false,
+          status: 'failed',
           output: `Failed to save reminder to database: ${remErr?.message || 'Database error'}.`,
         };
       }
@@ -303,24 +350,7 @@ export const AIBrain = {
     }
 
     // ---------------------------------------------------------
-    // 8. AUTHENTICATION
-    // ---------------------------------------------------------
-
-    const { data: sessionData } = await supabase.auth.getSession();
-    let userId = sessionData?.session?.user?.id;
-
-    if (!userId) {
-      const { data: userData, error: userError } = await supabase.auth.getUser();
-      if (userError || !userData?.user?.id) {
-        throw new Error(
-          'NEXORA requires an authenticated user before using the AI Brain.'
-        );
-      }
-      userId = userData.user.id;
-    }
-
-    // ---------------------------------------------------------
-    // 9. REAL CONVERSATION ID
+    // 8. REAL CONVERSATION ID
     // ---------------------------------------------------------
     //
     // Do NOT invent:
@@ -820,12 +850,15 @@ export const AIBrain = {
       .replace(/^(remind me to|create reminder to|create reminder for|set reminder for|set reminder to|reminder)\s+/i, '')
       .replace(/(naalaiku|inniku|kal|aaj|tomorrow|today)\s*/gi, '')
       .replace(/(at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|o'clock)?)/gi, '')
-      .replace(/(\d{1,2}\s*(?:mani|baje|am|pm)\s*(?:ku)?)/gi, '')
+      .replace(/(\d{1,2}\s*(?:mani|baje|am|pm)?\s*(?:ku)?)/gi, '')
       .replace(/(reminder\s*(?:podu|vey|lagao|karo)?)/gi, '')
       .trim();
 
     // Remove leading prepositions like "to "
     cleanedTitle = cleanedTitle.replace(/^to\s+/i, '').trim();
+
+    // Remove trailing punctuation left after phrase stripping
+    cleanedTitle = cleanedTitle.replace(/[.!?]+$/, '').trim();
 
     let title = cleanedTitle;
 

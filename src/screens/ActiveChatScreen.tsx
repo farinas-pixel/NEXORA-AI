@@ -361,7 +361,15 @@ export const ActiveChatScreen: React.FC<ActiveChatScreenProps> = ({
           ]}
         >
           {/* Metadata Badges for Bot Responses */}
-          {!isUser && (item.inferredContext || item.selectedAgent || item.detectedLanguage) && (
+          {!isUser && item.reminderConfirmation?.saved ? (
+            <View style={styles.metaRow}>
+              <View style={styles.reminderSavedBadge}>
+                <Text style={styles.reminderSavedBadgeText}>
+                  ✓ SAVED TO REMINDER
+                </Text>
+              </View>
+            </View>
+          ) : (!isUser && (item.inferredContext || item.selectedAgent || item.detectedLanguage)) ? (
             <View style={styles.metaRow}>
               {item.inferredContext && (
                 <View style={styles.contextBadge}>
@@ -385,7 +393,7 @@ export const ActiveChatScreen: React.FC<ActiveChatScreenProps> = ({
                 </View>
               )}
             </View>
-          )}
+          ) : null}
 
           {/* Attached Image */}
           {item.imageUri ? (
@@ -433,6 +441,65 @@ export const ActiveChatScreen: React.FC<ActiveChatScreenProps> = ({
           {/* Message Text */}
           <Text style={styles.messageText}>{item.text}</Text>
           <Text style={styles.timestamp}>{item.timestamp}</Text>
+
+          {/* Reminder Confirmation Card (verified persistence) */}
+          {!isUser && item.reminderConfirmation && (
+            <View style={styles.confirmationCard}>
+              {item.reminderConfirmation.saved ? (
+                <>
+                  <Text style={styles.confirmationTitle}>Reminder saved ✓</Text>
+                  <View style={styles.confirmationRow}>
+                    <Text style={styles.confirmationLabel}>Title:</Text>
+                    <Text style={styles.confirmationValue}>
+                      {item.reminderConfirmation.title}
+                    </Text>
+                  </View>
+                  <View style={styles.confirmationRow}>
+                    <Text style={styles.confirmationLabel}>Time:</Text>
+                    <Text style={styles.confirmationValue}>
+                      {new Date(item.reminderConfirmation.dueTime!).toLocaleTimeString(
+                        [],
+                        { hour: '2-digit', minute: '2-digit' }
+                      )}
+                    </Text>
+                  </View>
+                  <View style={styles.confirmationRow}>
+                    <Text style={styles.confirmationLabel}>Saved in:</Text>
+                    <Text style={styles.confirmationValue}>
+                      {item.reminderConfirmation.section}
+                    </Text>
+                  </View>
+                </>
+              ) : item.reminderConfirmation.status === 'verification_failed' ? (
+                <>
+                  <Text style={styles.confirmationTitleFailed}>
+                    ⚠️ Reminder verification failed
+                  </Text>
+                  <Text style={styles.confirmationMessage}>
+                    {item.reminderConfirmation.message}
+                  </Text>
+                </>
+              ) : item.reminderConfirmation.status === 'failed' ? (
+                <>
+                  <Text style={styles.confirmationTitleFailed}>
+                    ❌ Reminder not saved
+                  </Text>
+                  <Text style={styles.confirmationMessage}>
+                    {item.reminderConfirmation.message}
+                  </Text>
+                </>
+              ) : (
+                <>
+                  <Text style={styles.confirmationTitlePending}>
+                    ⏳ Reminder waiting to sync
+                  </Text>
+                  <Text style={styles.confirmationMessage}>
+                    {item.reminderConfirmation.message}
+                  </Text>
+                </>
+              )}
+            </View>
+          )}
 
           {/* Follow-up Suggestion Chips */}
           {!isUser && item.followUpSuggestions && item.followUpSuggestions.length > 0 && (
@@ -1109,6 +1176,19 @@ const styles = StyleSheet.create({
     fontSize: 8,
     fontFamily: theme.typography.fontFamily.bold,
   },
+  reminderSavedBadge: {
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: theme.borderRadius.xs,
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.45)',
+  },
+  reminderSavedBadgeText: {
+    color: '#10B981',
+    fontSize: 9,
+    fontFamily: theme.typography.fontFamily.bold,
+  },
   toolTag: {
     backgroundColor: 'rgba(16, 185, 129, 0.12)',
     borderColor: 'rgba(16, 185, 129, 0.3)',
@@ -1133,6 +1213,61 @@ const styles = StyleSheet.create({
     fontSize: 8,
     alignSelf: 'flex-end',
     marginTop: 4,
+  },
+  confirmationCard: {
+    marginTop: 8,
+    padding: 10,
+    borderRadius: theme.borderRadius.md,
+    backgroundColor: 'rgba(16, 185, 129, 0.10)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.30)',
+  },
+  confirmationCardPending: {
+    backgroundColor: 'rgba(245, 158, 11, 0.10)',
+    borderColor: 'rgba(245, 158, 11, 0.30)',
+  },
+  confirmationCardFailed: {
+    backgroundColor: 'rgba(239, 68, 68, 0.10)',
+    borderColor: 'rgba(239, 68, 68, 0.30)',
+  },
+  confirmationTitle: {
+    color: '#10B981',
+    fontSize: 11,
+    fontFamily: theme.typography.fontFamily.bold,
+    marginBottom: 4,
+  },
+  confirmationTitlePending: {
+    color: '#F59E0B',
+    fontSize: 11,
+    fontFamily: theme.typography.fontFamily.bold,
+    marginBottom: 4,
+  },
+  confirmationTitleFailed: {
+    color: '#EF4444',
+    fontSize: 11,
+    fontFamily: theme.typography.fontFamily.bold,
+    marginBottom: 4,
+  },
+  confirmationRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 2,
+  },
+  confirmationLabel: {
+    color: theme.colors.text.muted,
+    fontSize: 9,
+    fontFamily: theme.typography.fontFamily.medium,
+  },
+  confirmationValue: {
+    color: theme.colors.text.primary,
+    fontSize: 9,
+    fontFamily: theme.typography.fontFamily.medium,
+  },
+  confirmationMessage: {
+    color: theme.colors.text.primary,
+    fontSize: 9,
+    lineHeight: 16,
+    marginBottom: 2,
   },
   followUpContainer: {
     marginTop: 8,

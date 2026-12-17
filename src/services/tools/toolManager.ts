@@ -17,8 +17,10 @@ export interface ToolDefinition {
 export interface ToolExecutionResult {
   toolName: string;
   success: boolean;
+  status?: 'saved' | 'pending_sync' | 'local_only' | 'failed';
   output: string;
   data?: unknown;
+  error?: string;
 }
 
 export const REGISTERED_TOOLS: Record<string, ToolDefinition> = {
@@ -133,23 +135,39 @@ export const ToolManager = {
         const category = (params.category as any) || 'personal';
         const priority = (params.priority as any) || 'medium';
         try {
-          const reminder = await ReminderService.createReminder(title, dueTime, category, priority);
-          const isOffline = reminder.syncStatus === 'pending_sync';
+          const result = await ReminderService.createReminder(title, dueTime, category, priority);
+          const reminder = result.reminder;
+          if (!reminder) {
+            return {
+              toolName,
+              success: false,
+              status: 'failed',
+              output: result.error
+                ? `Failed to save reminder: ${result.error}`
+                : 'Failed to save reminder to database.',
+              error: result.error,
+            };
+          }
+          const isOffline = result.status === 'pending_sync' || result.status === 'local_only';
           const timeFormatted = new Date(reminder.dueTime).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
           const output = isOffline
-            ? `Reminder saved locally (offline, pending sync): "${reminder.title}" for ${timeFormatted}.`
+            ? `Reminder saved locally (${result.status === 'local_only' ? 'local-only' : 'offline, pending sync'}): "${reminder.title}" for ${timeFormatted}.`
             : `Scheduled reminder: "${reminder.title}" for ${timeFormatted}.`;
           return {
             toolName,
-            success: true,
+            success: result.success,
+            status: result.status,
             output,
             data: reminder,
+            error: result.error,
           };
         } catch (err: any) {
           return {
             toolName,
             success: false,
+            status: 'failed',
             output: `Failed to save reminder: ${err?.message || 'Database error'}.`,
+            error: err?.message || 'Database error',
           };
         }
       }

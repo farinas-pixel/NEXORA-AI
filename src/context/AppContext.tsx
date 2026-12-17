@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { AppState } from 'react-native';
 import type { AvatarState } from '../config/constants';
 import type { TabName } from '../components/common/BottomNavBar';
 import {
@@ -17,6 +18,7 @@ import * as SecureStore from '../services/secureStore';
 import { AIBrain, RobotReaction, VisualEnvironment, InferredContext, DetectedLanguage, AgentRole } from '../services/ai/aiBrain';
 import { NetworkService } from '../services/network/networkService';
 import { ReminderService, ReminderItem } from '../services/reminders/reminderService';
+import { CreateReminderResult } from '../services/backend/supabaseDataService';
 import { DataResetService } from '../services/dataResetService';
 import { SocialService } from '../services/social/socialService';
 import { AppLanguage, TranslationKey, translate } from '../i18n';
@@ -36,6 +38,15 @@ export interface ChatMessage {
   toolResult?: {
     toolName: string;
     output: string;
+  };
+  reminderConfirmation?: {
+    saved: boolean;
+    status: 'saved' | 'pending_sync' | 'local_only' | 'failed' | 'verification_failed';
+    title?: string;
+    dueTime?: string;
+    category?: string;
+    section?: string;
+    message?: string;
   };
   inferredContext?: InferredContext;
   selectedAgent?: AgentRole;
@@ -109,8 +120,8 @@ interface AppContextType {
   // Reminders
   reminders: ReminderItem[];
   missedReminders: ReminderItem[];
-  refreshReminders: () => Promise<void>;
-  createReminder: (title: string, dueTime: string, category?: ReminderItem['category'], priority?: ReminderItem['priority']) => Promise<ReminderItem>;
+  refreshReminders: () => Promise<ReminderItem[]>;
+  createReminder: (title: string, dueTime: string, category?: ReminderItem['category'], priority?: ReminderItem['priority']) => Promise<CreateReminderResult>;
   completeReminder: (id: string) => Promise<void>;
   rescheduleReminder: (id: string, newDueTime: string) => Promise<void>;
   cancelReminder: (id: string) => Promise<void>;
@@ -212,13 +223,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [isOnline, setIsOnline] = useState<boolean>(true);
 
-  const refreshReminders = useCallback(async () => {
+  const refreshReminders = useCallback(async (): Promise<ReminderItem[]> => {
     try {
       const all = await ReminderService.getReminders();
       setReminders(all);
       setMissedReminders(all.filter((r) => r.status === 'missed'));
+      return all;
     } catch (e) {
       console.warn('[AppContext] Failed to refresh reminders:', e);
+      return [];
     }
   }, []);
 
@@ -245,6 +258,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       setReminders(savedReminders);
       setMissedReminders(savedReminders.filter((r) => r.status === 'missed'));
+
+      // Schedule native notifications for pending reminders after app restart
+      // This rebuilds in-memory alarm state after process death or reboot
+      try {
+        const syncResult = await ReminderService.scheduleAllPendingReminders();
+        if (syncResult.scheduled > 0) {
+          console.log(
+            `[AppContext] Scheduled ${syncResult.scheduled} pending reminder notifications`,
+          );
+        }
+      } catch (e) {
+        console.warn('[AppContext] scheduleAllPendingReminders notice:', e);
+      }
       if (activeConvo) {
         setActiveConversationId(activeConvo.id);
         const storedMsgs = await supabaseDataService.fetchConversationMessages(activeConvo.id).catch(() => []);
@@ -307,6 +333,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loadUserDataRef.current().catch((e) => {
           console.warn('[AppContext] Network reconnect loadUserData notice:', e);
         });
+        // Retry any pending reminders now that connectivity is restored
+        ReminderService.retryPendingReminders().catch((e) => {
+          console.warn('[AppContext] Network reconnect retryPendingReminders notice:', e);
+        });
+        supabaseDataService.syncPendingReminders().catch((e) => {
+          console.warn('[AppContext] Network reconnect syncPendingReminders notice:', e);
+        });
+        ReminderService.scheduleAllPendingReminders().catch((e) => {
+          console.warn('[AppContext] Network reconnect scheduleAllPendingReminders notice:', e);
+        });
       } else {
         // Lost internet connection
         setAvatarState('offline');
@@ -317,6 +353,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       isMounted = false;
       unsubscribe();
+    };
+  }, []); // Registered once per provider mount lifecycle
+
+  // Sync pending reminders when app returns to foreground
+  useEffect(() => {
+    let isMounted = true;
+    const subscription = AppState.addEventListener('change', (nextAppState) => {
+      if (!isMounted) return;
+      if (nextAppState === 'active') {
+        // App came to foreground — retry pending reminders
+        ReminderService.retryPendingReminders().catch((e) => {
+          console.warn('[AppContext] Foreground retryPendingReminders notice:', e);
+        });
+        supabaseDataService.syncPendingReminders().catch((e) => {
+          console.warn('[AppContext] Foreground syncPendingReminders notice:', e);
+        });
+        ReminderService.scheduleAllPendingReminders().catch((e) => {
+          console.warn('[AppContext] Foreground scheduleAllPendingReminders notice:', e);
+        });
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      subscription.remove();
     };
   }, []); // Registered once per provider mount lifecycle
 
@@ -520,6 +581,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const signOut = useCallback(async () => {
+    // Capture userId BEFORE clearing active user, so sync state keys can be cleaned up
+    const currentUserId = userRef.current?.id;
     userRef.current = null;
     StorageService.setActiveUser(null);
     try {
@@ -533,10 +596,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       console.warn('[AppContext] Error during supabaseSignOut:', e);
     }
 
-    try {
+    // Clear sync state for the signing-out user to prevent cross-account contamination
+    if (currentUserId) {
+      await supabaseDataService.clearLocalCache(currentUserId);
+    } else {
       await supabaseDataService.clearLocalCache();
-    } catch (e) {
-      console.warn('[AppContext] Error clearing local cache:', e);
     }
 
     setUser(null);
@@ -758,14 +822,94 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setRobotReaction(brainResult.robotReaction);
       setAvatarState(brainResult.robotReaction === 'speaking' ? 'responding' : 'idle');
 
-      // Refresh reminders if reminder was created
+      // Refresh reminders if reminder was created, then verify actual persistence.
+      // Uses the shared ReminderService.verifyReminderPersistence so Chat and Voice
+      // apply identical persistence rules (no separate reminder business logic).
+      let reminderConfirmation: ChatMessage['reminderConfirmation'] | undefined;
       if (brainResult.reminderCreated) {
-        await refreshReminders();
+        const allReminders = await refreshReminders();
+
+        const verification = await ReminderService.verifyReminderPersistence(
+          brainResult.reminderCreated,
+          allReminders
+        );
+
+        if (verification.saved && verification.reminder) {
+          const savedReminder = verification.reminder;
+          const dueDate = new Date(savedReminder.dueTime);
+          const isToday =
+            dueDate.toDateString() === new Date().toDateString();
+          const section = isToday
+            ? 'My Day → Today\'s Reminders'
+            : `My Day → ${dueDate.toLocaleDateString(
+                [],
+                { year: 'numeric', month: 'long', day: 'numeric' }
+              )} Reminders`;
+          reminderConfirmation = {
+            saved: true,
+            status: 'saved',
+            title: savedReminder.title,
+            dueTime: savedReminder.dueTime,
+            category: savedReminder.category,
+            section,
+            message: `Reminder saved ✓\nTitle: ${savedReminder.title}\nDate: ${dueDate.toLocaleDateString([], { year: 'numeric', month: 'long', day: 'numeric' })}\nTime: ${dueDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}\nSaved in: ${section}`,
+          };
+        } else if (
+          verification.status === 'pending_sync' ||
+          verification.status === 'local_only'
+        ) {
+          const reminder = verification.reminder;
+          reminderConfirmation = {
+            saved: false,
+            status: verification.status,
+            title: reminder?.title,
+            dueTime: reminder?.dueTime,
+            section: 'My Day → Today\'s Reminders',
+            message:
+              verification.status === 'local_only'
+                ? 'Reminder is saved locally only — not synced to cloud.'
+                : 'Reminder is waiting to sync to the cloud.',
+          };
+        } else if (verification.status === 'verification_failed') {
+          const reminder = verification.reminder;
+          reminderConfirmation = {
+            saved: false,
+            status: 'verification_failed',
+            title: reminder?.title,
+            dueTime: reminder?.dueTime,
+            section: 'Unknown',
+            message: 'Reminder was saved but could not be verified in your reminders list.',
+          };
+        } else {
+          reminderConfirmation = {
+            saved: false,
+            status: 'failed',
+            title: verification.reminder?.title,
+            message:
+              brainResult.reminderCreated.error ||
+              'I couldn\'t save your reminder. Please try again.',
+          };
+        }
+      }
+
+      // Build confirmation text for the assistant message
+      let confirmationText = '';
+      if (reminderConfirmation) {
+        if (reminderConfirmation.saved) {
+          confirmationText = `\n\n${reminderConfirmation.message}`;
+        } else if (
+          reminderConfirmation.status === 'pending_sync' ||
+          reminderConfirmation.status === 'local_only'
+        ) {
+          confirmationText = `\n\n⏳ ${reminderConfirmation.message}`;
+        } else {
+          confirmationText = `\n\n❌ ${reminderConfirmation.message}`;
+        }
       }
 
       const finalOutput = directToolOutput
-        ? `${directToolOutput.output}\n\n${brainResult.aiResponseText}`
-        : brainResult.aiResponseText;
+        ? `${directToolOutput.output}\n\n${brainResult.aiResponseText}${confirmationText}`
+        : `${brainResult.aiResponseText}${confirmationText}`;
 
       const botMsg: ChatMessage = {
         id: `msg_${Date.now() + 1}`,
@@ -776,6 +920,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           toolName: brainResult.toolResult.toolName,
           output: brainResult.toolResult.output,
         } : undefined),
+        reminderConfirmation,
         inferredContext: brainResult.inferredContext,
         selectedAgent: brainResult.selectedAgent,
         detectedLanguage: brainResult.detectedLanguage,
@@ -950,10 +1095,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dueTime: string,
       category?: ReminderItem['category'],
       priority?: ReminderItem['priority']
-    ) => {
-      const item = await ReminderService.createReminder(title, dueTime, category, priority);
+    ): Promise<CreateReminderResult> => {
+      const result = await ReminderService.createReminder(title, dueTime, category, priority);
       await refreshReminders();
-      return item;
+      return result;
     },
     [refreshReminders]
   );

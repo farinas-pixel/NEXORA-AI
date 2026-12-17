@@ -237,13 +237,19 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({ navigation }) =>
         });
         setRemindersList(updated);
       } else {
-        await ReminderService.createReminder(
+        const result = await ReminderService.createReminder(
           trimmedTitle,
           isoDueTime,
           formCategory,
           formPriority,
           { notes: formNotes.trim() || undefined }
         );
+        if (!result.success) {
+          Alert.alert('Error', result.error || 'Failed to save reminder.');
+          setIsEditorVisible(false);
+          refreshReminders().catch(() => {});
+          return;
+        }
         const updated = await ReminderService.getReminders();
         setRemindersList(updated);
       }

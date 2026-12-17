@@ -469,7 +469,7 @@ export const MyDayScreen: React.FC<MyDayScreenProps> = ({ navigation }) => {
 
       // 2. Persist in background
       try {
-        const created = await ReminderService.createReminder(
+        const result = await ReminderService.createReminder(
           data.title.trim(),
           dueIso,
           data.category,
@@ -480,6 +480,7 @@ export const MyDayScreen: React.FC<MyDayScreenProps> = ({ navigation }) => {
             relaxationMinutes: data.relaxationMinutes,
           }
         );
+        const created = result.reminder;
         if (created && created.id !== tempId) {
           setReminders((prev) => prev.map((r) => (r.id === tempId ? created : r)));
         }
@@ -510,6 +511,17 @@ export const MyDayScreen: React.FC<MyDayScreenProps> = ({ navigation }) => {
       setMissedReminders(missed);
     } catch (err: any) {
       Alert.alert('Error', err?.message || 'Failed to dismiss');
+    }
+  };
+
+  const handleRetrySync = async (id: string) => {
+    try {
+      const result = await ReminderService.retryPendingReminders();
+      if (result.retried > 0) {
+        await refreshReminders();
+      }
+    } catch (err: any) {
+      Alert.alert('Error', err?.message || 'Failed to retry sync');
     }
   };
 
@@ -743,6 +755,7 @@ export const MyDayScreen: React.FC<MyDayScreenProps> = ({ navigation }) => {
           onRescheduleMissed={handleRescheduleMissed}
           onDismissMissed={handleDismissMissed}
           onFollowUpAction={handleFollowUpAction}
+          onRetrySync={handleRetrySync}
           onAddNewReminder={() => navigation.navigate('Calendar')}
           onViewAll={() => navigation.navigate('Calendar')}
         />

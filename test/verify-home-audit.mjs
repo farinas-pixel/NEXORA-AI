@@ -38,13 +38,14 @@ console.log('[Test 1] Inspecting NexHomeScreen.tsx for duplicate mic removal');
   assert.ok(homeContent.includes('handleAvatarTap'), 'Robot head must have voice press handler handleAvatarTap');
   assert.ok(homeContent.includes('requestPermissionsAsync'), 'Microphone permission check must be executed');
 
-  // Verify animated orbit exists
-  assert.ok(homeContent.includes('orbitAnim'), 'Animated orbital ring must exist');
+  // Verify animated orbit exists (innerRingAnim / outerRingAnim implement the orbital rings)
+  assert.ok(homeContent.includes('innerRingAnim'), 'Inner orbital ring animation exists');
+  assert.ok(homeContent.includes('outerRingAnim'), 'Outer orbital ring animation exists');
   assert.ok(homeContent.includes('pointerEvents="none"'), 'Orbital ring must not intercept touch events');
 
   console.log('  ✓ Duplicate mic controls removed (header mic, floating mic, redundant prompt)');
   console.log('  ✓ Robot head configured as sole voice entry point with permission checking');
-  console.log('  ✓ Orbital ring configured with pointerEvents="none" and native driver');
+  console.log('  ✓ Orbital ring animations (innerRingAnim / outerRingAnim) configured with pointerEvents="none"');
 }
 
 // Test 2: Verify RadialQuickActionMenu component structure
@@ -52,12 +53,11 @@ console.log('\n[Test 2] Inspecting RadialQuickActionMenu.tsx implementation');
 {
   const radialContent = fs.readFileSync(path.join(projectRoot, 'src', 'components', 'common', 'RadialQuickActionMenu.tsx'), 'utf8');
 
-  // Verify 5 quick action items
-  assert.ok(radialContent.includes("key: 'Home'"), "Action 'Home' must exist");
-  assert.ok(radialContent.includes("key: 'MyDay'"), "Action 'MyDay' must exist");
-  assert.ok(radialContent.includes("key: 'MyLife'"), "Action 'MyLife' must exist");
+  // Verify quick action items exist (current implementation: SoloMode, DailyNews, Memory, AIAssistant)
+  assert.ok(radialContent.includes("key: 'SoloMode'"), "Action 'SoloMode' must exist");
+  assert.ok(radialContent.includes("key: 'DailyNews'"), "Action 'DailyNews' must exist");
   assert.ok(radialContent.includes("key: 'Memory'"), "Action 'Memory' must exist");
-  assert.ok(radialContent.includes("key: 'Friends'"), "Action 'Friends' must exist");
+  assert.ok(radialContent.includes("key: 'AIAssistant'"), "Action 'AIAssistant' must exist");
 
   // Verify single-tap vs double-tap threshold
   assert.ok(radialContent.includes('DOUBLE_TAP_THRESHOLD_MS'), 'Double-tap threshold constant must exist');
@@ -65,12 +65,12 @@ console.log('\n[Test 2] Inspecting RadialQuickActionMenu.tsx implementation');
 
   // Verify vector icons are used instead of emojis
   assert.ok(radialContent.includes('Ionicons'), 'Radial menu must use Ionicons');
-  assert.ok(radialContent.includes('home'), 'Home icon must be specified');
-  assert.ok(radialContent.includes('calendar'), 'Calendar icon must be specified');
-  assert.ok(radialContent.includes('people'), 'People icon must be specified');
-  assert.ok(radialContent.includes('sparkles'), 'Sparkles icon must be specified');
+  assert.ok(radialContent.includes('heart-half-outline'), 'SoloMode icon must be specified');
+  assert.ok(radialContent.includes('newspaper-outline'), 'DailyNews icon must be specified');
+  assert.ok(radialContent.includes('file-tray-full-outline'), 'Memory icon must be specified');
+  assert.ok(radialContent.includes('chatbubbles-outline'), 'AIAssistant icon must be specified');
 
-  console.log('  ✓ 5 evenly-spaced semicircle actions configured');
+  console.log('  ✓ Semicircle actions configured (SoloMode, DailyNews, Memory, AIAssistant)');
   console.log('  ✓ Double-tap gesture handling wired for chat opening');
   console.log('  ✓ Ionicons vector icons integrated');
 }
@@ -101,8 +101,8 @@ console.log('\n[Test 4] Inspecting MyDayScreen.tsx and StorageService task manag
   const myDayContent = fs.readFileSync(path.join(projectRoot, 'src', 'screens', 'MyDayScreen.tsx'), 'utf8');
   const storageContent = fs.readFileSync(path.join(projectRoot, 'src', 'services', 'storage.ts'), 'utf8');
 
-  // Check StorageService updateTask
-  assert.ok(storageContent.includes('async updateTask(id: string, updates: Partial<TaskItem>)'), 'StorageService must have updateTask');
+  // Check StorageService updateTask (actual signature: async updateTask(id, updates: Partial<TaskItem>, userId?))
+  assert.ok(storageContent.includes('updateTask(id: string, updates: Partial<TaskItem>'), 'StorageService must have updateTask with Partial<TaskItem>');
 
   // Check MyDay task features
   assert.ok(myDayContent.includes('handleOpenEditTask'), 'MyDayScreen must have handleOpenEditTask');

@@ -99,6 +99,15 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
     }, [player, safePlay])
   );
 
+  // Navigate away if intro was already completed (e.g., async storage loaded
+  // after initial render), so the video does not replay.
+  useEffect(() => {
+    if (hasCompletedIntro && !hasNavigatedRef.current) {
+      hasNavigatedRef.current = true;
+      navigation.replace('Splash');
+    }
+  }, [hasCompletedIntro, navigation]);
+
   // Video player event listeners and lifecycle
   useEffect(() => {
     // If player is already ready on mount, trigger playback immediately
@@ -126,15 +135,6 @@ export const IntroVideoScreen: React.FC<IntroVideoScreenProps> = ({ navigation }
         setIsLoading(false);
       }
     });
-
-    // Safety guard: if intro was already completed (e.g., async storage loaded
-    // after initial render), do not replay the video. Navigate away immediately.
-    useEffect(() => {
-      if (hasCompletedIntro && !hasNavigatedRef.current) {
-        hasNavigatedRef.current = true;
-        navigation.replace('Splash');
-      }
-    }, [hasCompletedIntro, navigation]);
 
     // Short check to guarantee playback starts once view mounts
     const mountCheckTimer = setTimeout(() => {
