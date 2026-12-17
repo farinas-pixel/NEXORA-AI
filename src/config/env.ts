@@ -33,7 +33,7 @@ export interface EnvConfig {
 export const env: EnvConfig = {
   apiUrl: resolveApiUrl(),
   mcpUrl: resolveMcpUrl(),
-  supabaseUrl: process.env.EXPO_PUBLIC_SUPABASE_URL || '',
+  supabaseUrl: process.env.EXPO_PUBLIC_SUPABASE_URL?.trim() || '',
   supabaseAnonKey: process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || '',
   isDev: __DEV__,
 };
