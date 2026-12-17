@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { View, Image, StyleSheet, Animated, StyleProp, ViewStyle, TouchableOpacity, Text } from 'react-native';
+import { Platform, View, Image, StyleSheet, Animated, StyleProp, ViewStyle, TouchableOpacity, Text } from 'react-native';
 import { theme } from '../../theme';
 import type { AvatarState } from '../../config/constants';
 import type { RobotReaction } from '../../services/ai/aiBrain';
@@ -41,12 +41,12 @@ export const NexAvatar: React.FC<NexAvatarProps> = ({
         Animated.timing(floatAnim, {
           toValue: -8,
           duration: 1800,
-          useNativeDriver: true,
+          useNativeDriver: Platform.OS !== 'web',
         }),
         Animated.timing(floatAnim, {
           toValue: 0,
           duration: 1800,
-          useNativeDriver: true,
+          useNativeDriver: Platform.OS !== 'web',
         }),
       ])
     );
@@ -57,12 +57,12 @@ export const NexAvatar: React.FC<NexAvatarProps> = ({
         Animated.timing(pulseAnim, {
           toValue: variant === 'listening' || variant === 'attention' ? 1.12 : 1.05,
           duration: variant === 'listening' ? 800 : 1200,
-          useNativeDriver: true,
+          useNativeDriver: Platform.OS !== 'web',
         }),
         Animated.timing(pulseAnim, {
           toValue: 1.0,
           duration: variant === 'listening' ? 800 : 1200,
-          useNativeDriver: true,
+          useNativeDriver: Platform.OS !== 'web',
         }),
       ])
     );
@@ -75,17 +75,17 @@ export const NexAvatar: React.FC<NexAvatarProps> = ({
           Animated.timing(rotateAnim, {
             toValue: variant === 'confused' ? 1 : 0.5,
             duration: 900,
-            useNativeDriver: true,
+            useNativeDriver: Platform.OS !== 'web',
           }),
           Animated.timing(rotateAnim, {
             toValue: variant === 'confused' ? -1 : -0.5,
             duration: 900,
-            useNativeDriver: true,
+            useNativeDriver: Platform.OS !== 'web',
           }),
           Animated.timing(rotateAnim, {
             toValue: 0,
             duration: 600,
-            useNativeDriver: true,
+            useNativeDriver: Platform.OS !== 'web',
           }),
         ])
       );
@@ -100,12 +100,12 @@ export const NexAvatar: React.FC<NexAvatarProps> = ({
           Animated.timing(bounceAnim, {
             toValue: -12,
             duration: 400,
-            useNativeDriver: true,
+            useNativeDriver: Platform.OS !== 'web',
           }),
           Animated.timing(bounceAnim, {
             toValue: 0,
             duration: 400,
-            useNativeDriver: true,
+            useNativeDriver: Platform.OS !== 'web',
           }),
           Animated.delay(1200),
         ])

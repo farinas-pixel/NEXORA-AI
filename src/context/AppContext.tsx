@@ -19,7 +19,6 @@ import { AIBrain, RobotReaction, VisualEnvironment, InferredContext, DetectedLan
 import { NetworkService } from '../services/network/networkService';
 import { ReminderService, ReminderItem } from '../services/reminders/reminderService';
 import { CreateReminderResult } from '../services/backend/supabaseDataService';
-import { DataResetService } from '../services/dataResetService';
 import { SocialService } from '../services/social/socialService';
 import { AppLanguage, TranslationKey, translate } from '../i18n';
 
@@ -237,10 +236,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadUserData = useCallback(async (targetUserId?: string) => {
     try {
-      await DataResetService.ensureTargetedReset().catch((e) => {
-        console.warn('[AppContext] Targeted data reset check notice:', e);
-      });
-
+      // NOTE: Automatic targeted data reset has been disabled on startup.
+      // DataResetService.ensureTargetedReset() is preserved as an exported
+      // service method for explicit/test invocation only — it no longer runs
+      // automatically and therefore cannot destructively reset production user
+      // data (reminders/tasks) on fresh web visits or during auth restoration.
       const { data: sessionData } = await supabase.auth.getSession();
       const currentUserId = targetUserId || userRef.current?.id || sessionData?.session?.user?.id;
 
@@ -423,9 +423,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             StorageService.isolateAndMigrateLegacyRecords(result.profile.id).catch((e) => {
               console.warn('[AppContext] Safe legacy migration notice:', e);
             });
-            DataResetService.ensureTargetedReset().catch((e) => {
-              console.warn('[AppContext] Targeted data reset notice:', e);
-            });
             loadUserDataRef.current(result.profile.id).catch((e) => {
               console.warn('[AppContext] Startup loadUserData notice:', e);
             });
@@ -444,9 +441,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setRestoreStatus('no-session');
             finalRestoreStatus = 'no-session';
             setRestoreError(null);
-            DataResetService.ensureTargetedReset().catch((e) => {
-              console.warn('[AppContext] Targeted local data reset notice:', e);
-            });
             break;
           }
 
@@ -475,6 +469,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // the user — isAuthenticated remains false and is only set to true on
       // result.status === 'success' above. This prevents the splash-screen
       // deadlock when Supabase is unreachable on Netlify/web.
+      setIsAuthReady(true);
+    } catch (err) {
+      // Defensive: guarantee isAuthReady is set even if an unexpected throw
+      // escapes the restore loop, so a failed optional service can never keep
+      // the app stuck on the Splash screen.
+      console.error('[AppContext] Session restoration threw unexpectedly:', err);
+      setRestoreStatus('error');
+      setRestoreError(err as Error);
       setIsAuthReady(true);
     } finally {
       restoreInProgressRef.current = false;

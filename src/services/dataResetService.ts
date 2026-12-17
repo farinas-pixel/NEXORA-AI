@@ -12,6 +12,7 @@
  * 6. Verifies persistent storage contains exactly one reminder and one task.
  */
 
+import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import { supabase } from './auth/supabaseClient';
@@ -93,12 +94,16 @@ export const DataResetService = {
 
     console.log(`[DataResetService] Pre-clearance: ${preReminders.length} reminders, ${preTasksCount} tasks.`);
 
-    // 3. Cancel all native scheduled notification alarms
-    try {
-      await withTimeout(Notifications.cancelAllScheduledNotificationsAsync(), 1500, null);
-      console.log('[DataResetService] Cancelled all native scheduled alarms.');
-    } catch (e) {
-      console.warn('[DataResetService] Warning cancelling native notifications:', e);
+    // 3. Cancel all native scheduled notification alarms (native only — unsupported on web)
+    if (Platform.OS !== 'web') {
+      try {
+        await withTimeout(Notifications.cancelAllScheduledNotificationsAsync(), 1500, null);
+        console.log('[DataResetService] Cancelled all native scheduled alarms.');
+      } catch (e) {
+        console.warn('[DataResetService] Warning cancelling native notifications:', e);
+      }
+    } else {
+      console.log('[DataResetService] Skipping native notification cancel on web.');
     }
 
     // 4. Delete unauthenticated/local records only — NEVER delete remote records of a signed-in account

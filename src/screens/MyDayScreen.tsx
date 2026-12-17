@@ -18,7 +18,6 @@ import { useApp } from '../context/AppContext';
 import { ReminderService, ReminderItem } from '../services/reminders/reminderService';
 import { StorageService, TaskItem } from '../services/storage';
 import { supabaseDataService } from '../services/backend/supabaseDataService';
-import { DataResetService } from '../services/dataResetService';
 import { BottomNavBar, TabName } from '../components/common/BottomNavBar';
 import type { ScreenNavProp } from '../types/navigation';
 
@@ -89,10 +88,9 @@ export const MyDayScreen: React.FC<MyDayScreenProps> = ({ navigation }) => {
 
   const loadDayData = async () => {
     try {
-      await DataResetService.ensureTargetedReset().catch((e) => {
-        console.warn('[MyDayScreen] Data reset notice:', e);
-      });
-
+      // NOTE: Automatic targeted data reset has been disabled.
+      // DataResetService.ensureTargetedReset() is preserved as an exported
+      // service method for explicit/test invocation only.
       const allReminders = await ReminderService.getReminders();
       const missed = await ReminderService.getMissedReminders();
 
