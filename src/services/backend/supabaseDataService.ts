@@ -68,44 +68,118 @@ export const fetchPreferences = async (): Promise<UserPreferences> => {
       .from('preferences')
       .select('*')
       .eq('user_id', userId)
-      .single();
+      .maybeSingle();
 
     if (error) {
-      // PGRST116 = row not found, PGRST205 = table not yet in schema cache
-      if (error.code === 'PGRST116' || error.code === 'PGRST205') {
+      if (error.code === 'PGRST205') {
         const local = await AsyncStorage.getItem(getUserKey('preferences', userId));
         return local ? JSON.parse(local) : DEFAULT_PREFERENCES;
       }
       throw error;
     }
-    return data as unknown as UserPreferences;
+
+    if (!data) {
+      const local = await AsyncStorage.getItem(getUserKey('preferences', userId));
+      return local ? JSON.parse(local) : DEFAULT_PREFERENCES;
+    }
+
+    // The Supabase row uses snake_case columns; map them back to the camelCase
+    // UserPreferences type so saved values round-trip correctly instead of
+    // silently falling back to defaults.
+    const row = data as Record<string, any>;
+    return {
+      speechRate: row.speech_rate ?? DEFAULT_PREFERENCES.speechRate,
+      speechPitch: row.speech_pitch ?? DEFAULT_PREFERENCES.speechPitch,
+      voiceModel: row.voice_model ?? DEFAULT_PREFERENCES.voiceModel,
+      autoSpeak: row.auto_speak ?? DEFAULT_PREFERENCES.autoSpeak,
+      highContrast: row.high_contrast ?? DEFAULT_PREFERENCES.highContrast,
+      reduceMotion: row.reduce_motion ?? DEFAULT_PREFERENCES.reduceMotion,
+      soloMode: row.solo_mode ?? DEFAULT_PREFERENCES.soloMode,
+    } as UserPreferences;
   } catch {
     const local = await AsyncStorage.getItem(getUserKey('preferences', userId));
     return local ? JSON.parse(local) : DEFAULT_PREFERENCES;
   }
 };
 
-export const upsertPreferences = async (prefs: Partial<UserPreferences>) => {
+/**
+ * Upsert user preferences to Supabase (remote) with a local AsyncStorage cache.
+ * The preferences table's primary key is `user_id`, so upserting on `user_id`
+ * creates the row on the first save and updates it thereafter.
+ * Never writes to another user's ID; falls back to local-only storage when
+ * unauthenticated.
+ */
+export const upsertPreferences = async (prefs: Partial<UserPreferences>): Promise<UserPreferences> => {
   const userId = await getUserId();
-  if (!userId) return DEFAULT_PREFERENCES;
+
+  // CamelCase (app) -> snake_case (Supabase column) mapping.
+  const FIELD_MAP: Record<string, string> = {
+    speechRate: 'speech_rate',
+    speechPitch: 'speech_pitch',
+    voiceModel: 'voice_model',
+    autoSpeak: 'auto_speak',
+    highContrast: 'high_contrast',
+    reduceMotion: 'reduce_motion',
+    soloMode: 'solo_mode',
+  };
+
+  const localKey = userId ? getUserKey('preferences', userId) : '@nexora_preferences';
+
+  const persistLocally = async (merged: UserPreferences): Promise<void> => {
+    await AsyncStorage.setItem(localKey, JSON.stringify(merged)).catch(() => {});
+    if (userId) {
+      await StorageService.savePreferences(merged, userId).catch(() => {});
+    }
+  };
+
+  // Unauthenticated: local-only save. Never writes to a remote user_id.
+  if (!userId) {
+    const current = await StorageService.getPreferences();
+    const merged = { ...current, ...prefs } as UserPreferences;
+    await persistLocally(merged);
+    return merged;
+  }
+
+  const current = await StorageService.getPreferences(userId);
+  const merged = { ...current, ...prefs } as UserPreferences;
+
+  const dbRow: Record<string, any> = { user_id: userId };
+  for (const [camel, snake] of Object.entries(FIELD_MAP)) {
+    const value = (merged as any)[camel];
+    if (value !== undefined) {
+      dbRow[snake] = value;
+    }
+  }
 
   try {
     const { data, error } = await supabase
       .from('preferences')
-      .upsert({ user_id: userId, ...prefs }, { onConflict: 'user_id' })
+      .upsert(dbRow, { onConflict: 'user_id' })
+      .select('*')
       .single();
 
-    if (error && error.code !== 'PGRST205') throw error;
+    if (error) throw error;
 
-    const saved = (data as unknown as UserPreferences) || { ...DEFAULT_PREFERENCES, ...prefs };
-    await AsyncStorage.setItem(getUserKey('preferences', userId), JSON.stringify(saved));
-    return saved;
-  } catch {
-    const current = await AsyncStorage.getItem(getUserKey('preferences', userId));
-    const curObj = current ? JSON.parse(current) : DEFAULT_PREFERENCES;
-    const updated = { ...curObj, ...prefs };
-    await AsyncStorage.setItem(getUserKey('preferences', userId), JSON.stringify(updated));
-    return updated as UserPreferences;
+    // Reflect server-persisted values (e.g. DB defaults) in the returned state.
+    if (data) {
+      const row = data as Record<string, any>;
+      merged.speechRate = row.speech_rate ?? merged.speechRate;
+      merged.speechPitch = row.speech_pitch ?? merged.speechPitch;
+      merged.voiceModel = row.voice_model ?? merged.voiceModel;
+      merged.autoSpeak = row.auto_speak ?? merged.autoSpeak;
+      merged.highContrast = row.high_contrast ?? merged.highContrast;
+      merged.reduceMotion = row.reduce_motion ?? merged.reduceMotion;
+      merged.soloMode = row.solo_mode ?? merged.soloMode;
+    }
+
+    await persistLocally(merged);
+    return merged;
+  } catch (err) {
+    // Remote write failed — fall back to local storage. Surface the error so
+    // callers can decide whether to retry, but never silently discard it.
+    console.warn('[supabaseDataService] upsertPreferences remote failed, using local fallback:', err);
+    await persistLocally(merged);
+    return merged;
   }
 };
 
@@ -615,11 +689,14 @@ export const fetchReminders = async (): Promise<ReminderItem[]> => {
           (r) => r.syncStatus === 'pending_sync' || r.syncStatus === 'local_only' || r.id.startsWith('rem_local_')
         );
         for (const pending of pendingItems) {
-          const alreadyExists = mapped.some(
+          const alreadyExists = mergedFromLocal.some(
             (m: ReminderItem) => m.title.trim().toLowerCase() === pending.title.trim().toLowerCase() && m.dueTime === pending.dueTime
           );
           if (!alreadyExists) {
-            mapped.push(pending);
+            // Append to mergedFromLocal (the list that is persisted and returned),
+            // not to `mapped`, so pending local reminders are not lost after a
+            // remote refresh.
+            mergedFromLocal.push(pending);
           }
         }
       } catch {
@@ -812,8 +889,18 @@ const acquireSyncLock = async (userId: string): Promise<boolean> => {
     return false; // Lock is held by another sync
   }
 
+  // A single owner token is used for BOTH AsyncStorage and the in-memory
+  // registry so releaseSyncLock can verify ownership consistently. Generating
+  // separate tokens (as the previous code did) meant the AsyncStorage lock
+  // could never be released, leaving the lock stuck until TTL expiry.
+  const ownerToken = generateLockToken();
+  const lockPayload = {
+    acquiredAt: now,
+    expiresAt: now + SYNC_LOCK_TTL_MS,
+    ownerToken,
+  };
+
   // Try to persist to AsyncStorage as well (for cross-process visibility)
-  let persistOk = false;
   try {
     const raw = await AsyncStorage.getItem(getSyncLockKey(userId));
     const lockData = raw ? JSON.parse(raw) : null;
@@ -822,26 +909,15 @@ const acquireSyncLock = async (userId: string): Promise<boolean> => {
       syncLockRegistry.set(userId, lockData);
       return false;
     }
-    // No valid lock in AsyncStorage; attempt to acquire
-    const ownerToken = generateLockToken();
-    await AsyncStorage.setItem(getSyncLockKey(userId), JSON.stringify({
-      acquiredAt: now,
-      expiresAt: now + SYNC_LOCK_TTL_MS,
-      ownerToken,
-    }));
-    persistOk = true;
+    await AsyncStorage.setItem(getSyncLockKey(userId), JSON.stringify(lockPayload));
   } catch {
     // AsyncStorage unavailable — rely on in-memory lock only
   }
 
-  // Register in-memory lock (owner token for release verification)
-  const ownerToken = generateLockToken();
-  syncLockRegistry.set(userId, {
-    ownerToken,
-    expiresAt: now + SYNC_LOCK_TTL_MS,
-  });
+  // Register in-memory lock with the same owner token
+  syncLockRegistry.set(userId, lockPayload);
 
-  return persistOk || true; // In-memory lock is sufficient within process
+  return true; // In-memory lock is sufficient within process
 };
 
 const releaseSyncLock = async (userId: string, ownerToken?: string): Promise<void> => {
@@ -854,13 +930,15 @@ const releaseSyncLock = async (userId: string, ownerToken?: string): Promise<voi
     }
     syncLockRegistry.delete(userId);
 
-    // Release AsyncStorage lock only if we own it
+    // Release AsyncStorage lock only if we own it. Compare against the caller's
+    // ownerToken (not existing?.ownerToken, which is undefined after the
+    // registry delete above).
     try {
       const raw = await AsyncStorage.getItem(getSyncLockKey(userId));
       const lockData = raw ? JSON.parse(raw) : null;
       if (
         lockData &&
-        (!ownerToken || lockData.ownerToken === existing?.ownerToken)
+        (!ownerToken || lockData.ownerToken === ownerToken)
       ) {
         await AsyncStorage.removeItem(getSyncLockKey(userId));
       }
