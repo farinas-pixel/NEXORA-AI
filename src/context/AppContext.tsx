@@ -470,11 +470,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       hasCompletedAuthResolutionRef.current = true;
-      // Only set isAuthReady when restoration is definitively resolved
-      // (success or no-session). On error/uncertain, keep false for retry.
-      if (finalRestoreStatus === 'success' || finalRestoreStatus === 'no-session') {
-        setIsAuthReady(true);
-      }
+      // Set isAuthReady once the restore attempt reaches any terminal state
+      // (success, no-session, or error). A restore error does NOT authenticate
+      // the user — isAuthenticated remains false and is only set to true on
+      // result.status === 'success' above. This prevents the splash-screen
+      // deadlock when Supabase is unreachable on Netlify/web.
+      setIsAuthReady(true);
     } finally {
       restoreInProgressRef.current = false;
     }
