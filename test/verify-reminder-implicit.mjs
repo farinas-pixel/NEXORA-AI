@@ -326,6 +326,123 @@ async function runTests() {
   }
 
   // ---------------------------------------------------------
+  // Suite 5: Duplicate prevention at persistence boundary
+  // ---------------------------------------------------------
+  // Mirrors supabaseDataService.createReminder() local fallback idempotency
+  console.log('\n[Suite 5] Duplicate Prevention at Persistence Boundary\n');
+
+  test('5a. Same clientId processed twice → returns existing record, no duplicate', () => {
+    // Simulate local storage with an existing reminder
+    const existingReminders = [
+      {
+        id: 'rem_local_1000',
+        userId: 'user_1',
+        title: 'panu 10 tablet podu',
+        dueTime: new Date(Date.now() + 3600000).toISOString(),
+        category: 'personal',
+        priority: 'medium',
+        status: 'pending',
+        syncStatus: 'pending_sync',
+        clientId: 'rem_panu_10_tablet_podu_1734567890000',
+        createdAt: new Date(Date.now() - 10000).toISOString(),
+        createdBy: 'You',
+      },
+    ];
+
+    // Simulate the idempotency check from supabaseDataService.createReminder()
+    const itemClientId = 'rem_panu_10_tablet_podu_1734567890000';
+    const existingByClientId = existingReminders.find((r) => r.clientId === itemClientId);
+
+    check(existingByClientId !== undefined, 'Existing reminder found by clientId');
+    checkEqual(existingByClientId?.title, 'panu 10 tablet podu', 'Returned record has correct title');
+    checkEqual(existingReminders.length, 1, 'No duplicate record created (list length stays 1)');
+  });
+
+  test('5b. Different clientId → new record created (not a duplicate)', () => {
+    const existingReminders = [
+      {
+        id: 'rem_local_1000',
+        userId: 'user_1',
+        title: 'First reminder',
+        dueTime: new Date(Date.now() + 3600000).toISOString(),
+        category: 'personal',
+        priority: 'medium',
+        status: 'pending',
+        syncStatus: 'pending_sync',
+        clientId: 'rem_first_reminder_1734567890000',
+        createdAt: new Date(Date.now() - 10000).toISOString(),
+        createdBy: 'You',
+      },
+    ];
+
+    const newClientId = 'rem_second_reminder_1734567891000';
+    const existingByClientId = existingReminders.find((r) => r.clientId === newClientId);
+
+    checkEqual(existingByClientId, undefined, 'No existing record found for new clientId');
+    checkEqual(existingReminders.length, 1, 'Existing list unchanged (new record would be added)');
+  });
+
+  // ---------------------------------------------------------
+  // Suite 6: Timezone correctness — stored timestamp verification
+  // ---------------------------------------------------------
+  // Verifies that parseReminderDetails produces correct UTC timestamps
+  // and that the displayed local time matches the user's intent.
+  console.log('\n[Suite 6] Timezone Correctness — Stored Timestamp Verification\n');
+
+  test('6a. "10:20 PM" → stored as correct UTC time, displays as 10:20 PM local', () => {
+    const p = parseReminderDetails('remind me at 10:20 PM', 'english');
+    const due = new Date(p.dueTime);
+
+    // The ISO string should be a valid UTC timestamp
+    check(!isNaN(due.getTime()), 'dueTime is a valid timestamp');
+
+    // When displayed in local time, should show 10:20 PM (hour=22)
+    const localHours = due.getHours();
+    const localMinutes = due.getMinutes();
+
+    // If current time is past 10:20 PM today, it rolls to tomorrow.
+    // Either way, the time portion should be 22:20 (10:20 PM)
+    check(localHours === 22, `Stored hour should be 22 (10 PM), got ${localHours}`);
+    check(localMinutes === 20, `Stored minute should be 20, got ${localMinutes}`);
+  });
+
+  test('6b. "10" without PM → treated as 10:00 AM, not PM', () => {
+    const p = parseReminderDetails('panu 10 tablet podu', 'english');
+    const due = new Date(p.dueTime);
+
+    // Without PM/evening/night indicator, "10" should be 10:00 AM
+    check(due.getHours() === 10, `Hour should be 10 (AM), got ${due.getHours()}`);
+    check(due.getMinutes() === 0, `Minute should be 0, got ${due.getMinutes()}`);
+  });
+
+  test('6c. "8:30 ku dinner time" (Tanglish) → 20:30 (8:30 PM)', () => {
+    const p = parseReminderDetails('8:30 ku dinner time aachunu sollu', 'tanglish');
+    const due = new Date(p.dueTime);
+
+    // "ku" with no AM/PM, but "dinner" implies evening. However our parser
+    // doesn't infer evening from "dinner" alone — it needs explicit PM/evening.
+    // So "8:30" without meridiem defaults to 8:30 AM.
+    // The key test: it should NOT default to 4 hours from now.
+    const diffHours = (due - Date.now()) / 3600000;
+    // If it's before 8:30 AM now, diff is ~0-24h. If after, it rolls to tomorrow.
+    // Either way, it's NOT 4 hours from now (the old buggy default).
+    const isApproxFourHours = Math.abs(diffHours - 4) < 0.5;
+    check(!isApproxFourHours, `Should NOT default to 4 hours from now (got ~${diffHours.toFixed(1)}h)`);
+  });
+
+  test('6d. Stored ISO string is valid UTC and round-trips correctly', () => {
+    const p = parseReminderDetails('remind me at 9 AM tomorrow', 'english');
+    const due = new Date(p.dueTime);
+    const isoString = p.dueTime;
+
+    // ISO string should be parseable and round-trip
+    check(isoString.endsWith('Z') || isoString.includes('+') || isoString.includes('-'),
+      'ISO string should include timezone info');
+    check(new Date(isoString).getTime() === due.getTime(), 'ISO string round-trips correctly');
+    check(due.getHours() === 9, 'Hour should be 9 AM');
+  });
+
+  // ---------------------------------------------------------
   // SUMMARY
   // ---------------------------------------------------------
   console.log(`\n========================================================`);

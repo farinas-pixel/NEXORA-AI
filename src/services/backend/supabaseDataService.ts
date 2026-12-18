@@ -838,6 +838,23 @@ export const createReminder = async (item: {
   const scopedKey = getUserKey('reminders', userId);
   const localCached = await AsyncStorage.getItem(scopedKey).catch(() => null);
   const existing: ReminderItem[] = localCached ? JSON.parse(localCached) : [];
+
+  // Idempotency: if a reminder with the same clientId already exists locally,
+  // return it instead of creating a duplicate. This covers retries, MCP
+  // double-invocation, and race conditions where the same logical request
+  // is processed more than once.
+  const existingByClientId = item.clientId
+    ? existing.find((r) => r.clientId === item.clientId)
+    : undefined;
+  if (existingByClientId) {
+    return {
+      success: true,
+      status: existingByClientId.syncStatus === 'synced' ? 'saved' : (existingByClientId.syncStatus ?? 'pending_sync'),
+      reminder: existingByClientId,
+      error: undefined,
+    };
+  }
+
   const updated = [fallbackItem, ...existing.filter((r) => r.id !== fallbackItem.id)];
   await AsyncStorage.setItem(scopedKey, JSON.stringify(updated));
   if (!isAuthUser) {

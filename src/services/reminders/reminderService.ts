@@ -217,6 +217,26 @@ export const ReminderService = {
       clientId?: string;
     }
   ): Promise<CreateReminderResult> {
+    // Idempotency gate: if a reminder with the same clientId already exists
+    // locally, return it instead of creating a duplicate. This covers MCP
+    // double-invocation, retries, and race conditions.
+    if (options?.clientId) {
+      try {
+        const allReminders = await this.getReminders();
+        const existing = allReminders.find((r) => r.clientId === options.clientId);
+        if (existing) {
+          return {
+            success: true,
+            status: existing.syncStatus === 'synced' ? 'saved' : (existing.syncStatus ?? 'pending_sync'),
+            reminder: existing,
+            error: undefined,
+          };
+        }
+      } catch {
+        // If dedup check fails, proceed with creation (best effort)
+      }
+    }
+
     const result = await supabaseDataService.createReminder({
       title: title.trim(),
       dueTime,

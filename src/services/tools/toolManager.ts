@@ -198,9 +198,11 @@ export const ToolManager = {
         title = 'Reminder';
       }
 
-      // Compute dueTime: use relative time if present, otherwise default to today + time
+      // Compute dueTime: parse specific clock time, relative time, or default
       let dueTime: string;
+      const now = new Date();
 
+      // --- Relative time: "innum 30 minutes la", "in 30 minutes", "after 1 hour" ---
       const relativeMatch = lower.match(/(innum|in|after)\s+(\d+)\s*(minute|min|manut|nera|hour|oras)\w*/i);
       if (relativeMatch) {
         const amount = parseInt(relativeMatch[2], 10);
@@ -210,8 +212,51 @@ export const ToolManager = {
           : amount * 60 * 1000;
         dueTime = new Date(Date.now() + ms).toISOString();
       } else {
-        // Default: today at the extracted time, or 4 hours from now if no time
-        dueTime = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+        // --- Specific clock time: "10", "8:30 PM", "6 mani", "9 baje", "at 9 PM" ---
+        const explicitTimeMatch = lower.match(/(\d{1,2})(?::(\d{2}))?\s*(ku|mani|baje|am|pm|o'clock|clock)?/i);
+        let parsedHour: number | null = null;
+        let parsedMinute = 0;
+
+        if (explicitTimeMatch && explicitTimeMatch[1]) {
+          const rawHour = parseInt(explicitTimeMatch[1], 10);
+          const rawMin = explicitTimeMatch[2] ? parseInt(explicitTimeMatch[2], 10) : 0;
+          const meridiem = (explicitTimeMatch[3] || '').toLowerCase();
+
+          if (rawHour >= 0 && rawHour <= 24) {
+            parsedHour = rawHour;
+            parsedMinute = rawMin;
+
+            const isMorning = meridiem === 'am' ||
+              lower.includes('morning') || lower.includes('subah') ||
+              lower.includes('kaalai') || lower.includes('kalai');
+
+            const isEveningOrNight = meridiem === 'pm' ||
+              lower.includes('evening') || lower.includes('night') ||
+              lower.includes('shaam') || lower.includes('maala') ||
+              lower.includes('iravu');
+
+            if (isEveningOrNight && !isMorning && parsedHour < 12) {
+              parsedHour += 12;
+            } else if (isMorning && parsedHour === 12) {
+              parsedHour = 0;
+            }
+          }
+        }
+
+        if (parsedHour !== null) {
+          const targetTime = new Date();
+          targetTime.setHours(parsedHour, parsedMinute, 0, 0);
+
+          // If time has already passed today, schedule for tomorrow
+          if (targetTime.getTime() <= Date.now()) {
+            targetTime.setDate(targetTime.getDate() + 1);
+          }
+
+          dueTime = targetTime.toISOString();
+        } else {
+          // No time expression found — default to 4 hours from now
+          dueTime = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+        }
       }
 
       return {
