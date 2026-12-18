@@ -214,6 +214,7 @@ export const ReminderService = {
       relaxationMinutes?: number;
       speak?: boolean;
       voiceLanguage?: string;
+      clientId?: string;
     }
   ): Promise<CreateReminderResult> {
     const result = await supabaseDataService.createReminder({
@@ -224,6 +225,7 @@ export const ReminderService = {
       notes: options?.notes,
       isPinned: options?.isPinned,
       relaxationMinutes: options?.relaxationMinutes,
+      clientId: options?.clientId,
     });
 
     // Schedule real native device notification so alarm triggers even when app is closed.

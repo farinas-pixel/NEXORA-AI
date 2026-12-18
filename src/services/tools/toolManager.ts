@@ -96,6 +96,13 @@ export const ToolManager = {
       const fact = prompt.replace(/remember that|save memory/i, '').trim();
       return { toolName: 'save_to_memory_vault', params: { fact: fact || prompt } };
     }
+
+    // Implicit reminder detection (no explicit "reminder" keyword required)
+    const implicitReminder = this.detectImplicitReminderIntent(prompt, q);
+    if (implicitReminder) {
+      return implicitReminder;
+    }
+
     if (
       q.includes('took medicine') ||
       q.includes('took pill') ||
@@ -110,6 +117,112 @@ export const ToolManager = {
     if (q.startsWith('new goal') || q.startsWith('set goal') || q.includes('my goal is')) {
       const title = prompt.replace(/new goal|set goal|my goal is/i, '').trim();
       return { toolName: 'create_goal', params: { title: title || 'New Objective' } };
+    }
+
+    return null;
+  },
+
+  /**
+   * Detect implicit reminder intent from natural language without requiring
+   * the explicit word "reminder".
+   *
+   * Returns a create_reminder tool intent with extracted title and dueTime,
+   * or null if no reminder intent is detected.
+   *
+   * Excluded (ordinary questions / discussions about reminders):
+   * - Questions ending in "?" asking about time ("8:30 ku enna time?")
+   * - Questions asking how to set reminders ("reminder epdi set panradhu?")
+   * - Statements that merely mention reminders without creating one
+   */
+  detectImplicitReminderIntent(
+    prompt: string,
+    lower: string
+  ): { toolName: string; params: Record<string, unknown> } | null {
+    // --- Exclusion: ordinary questions / discussions about reminders ---
+    // If the user is asking a question about time or how reminders work,
+    // do NOT create a reminder.
+    if (lower.endsWith('?')) {
+      const questionWords = [
+        'enna', 'what', 'when', 'epdi', 'how', 'kaalam', 'time',
+        'which', 'where', 'why',
+      ];
+      const isQuestion = questionWords.some((w) => lower.includes(w));
+      const mentionsReminder = lower.includes('reminder');
+      if (isQuestion && mentionsReminder) {
+        // e.g. "Dinner reminder epdi set panradhu?" — discussing reminders, not creating one
+        return null;
+      }
+      if (lower.includes('time') || lower.includes('enna') || lower.includes('when')) {
+        // e.g. "8:30 ku enna time?" — ordinary question about time
+        return null;
+      }
+    }
+
+    // --- Positive signal: time expressions that indicate a reminder ---
+    // Tamil/Tanglish time markers: "X mani", "X ku", "X baje", "X PM/AM"
+    const timePatterns = [
+      // "8:30 ku", "6 mani", "9 PM", "at 9", "7 baje", "6:30 PM ku"
+      /(\d{1,2})(?::(\d{2}))?\s*(ku|mani|baje|am|pm|o'clock|clock)\b/i,
+      // "at 9 PM", "at 8:30"
+      /\bat\s+\d{1,2}(?::\d{2})?\s*(am|pm)?\b/i,
+      // "tomorrow morning 7 ku", "naalaiku 6 mani"
+      /(naalaiku|kal|tomorrow|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i,
+      // Relative time: "innum 30 minutes la", "in 30 minutes", "after 1 hour"
+      /(innum|in|after)\s+\d+\s*(minute|min|manut|nera|hour|oras)\w*/i,
+    ];
+
+    const hasTimeExpression = timePatterns.some((re) => re.test(lower));
+
+    // --- Positive signal: tell/sollu/remind verbs indicating intent to be reminded ---
+    const tellVerbs = [
+      'sollu', 'solla', 'tell', 'remind', 'reminder', 'pannu', 'panna',
+      'lagao', 'yaad', 'karo', 'alert', 'notify', 'notify me',
+      'wake me', 'wake up panna', 'remember me',
+    ];
+    const hasTellVerb = tellVerbs.some((v) => lower.includes(v));
+
+    // --- Combined signal: time expression + tell verb = reminder intent ---
+    if (hasTimeExpression && hasTellVerb) {
+      // Extract title: everything except time expressions and tell verbs
+      let title = prompt
+        .replace(/(\d{1,2})(?::(\d{2}))?\s*(ku|mani|baje|am|pm|o'clock|clock)\b/gi, '')
+        .replace(/\bat\s+\d{1,2}(?::\d{2})?\s*(am|pm)?\b/gi, '')
+        .replace(/(naalaiku|kal|tomorrow|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/gi, '')
+        .replace(/(innum|in|after)\s+\d+\s*(minute|min|manut|nera|hour|oras)\w*/gi, '')
+        .replace(/\b(sollu|solla|tell|remind|reminder|pannu|panna|lagao|yaad|karo|alert|notify|remember me|wake me|wake up)\b/gi, '')
+        .replace(/^(enakku|naan|enu|please|pls|kindly)\s+/i, '')
+        .replace(/^[,.\s]+|[,.\s]+$/g, '')
+        .trim();
+
+      if (!title || title.length < 2) {
+        title = 'Reminder';
+      }
+
+      // Compute dueTime: use relative time if present, otherwise default to today + time
+      let dueTime: string;
+
+      const relativeMatch = lower.match(/(innum|in|after)\s+(\d+)\s*(minute|min|manut|nera|hour|oras)\w*/i);
+      if (relativeMatch) {
+        const amount = parseInt(relativeMatch[2], 10);
+        const unit = relativeMatch[3].toLowerCase();
+        const ms = unit.startsWith('hour') || unit.startsWith('oras')
+          ? amount * 60 * 60 * 1000
+          : amount * 60 * 1000;
+        dueTime = new Date(Date.now() + ms).toISOString();
+      } else {
+        // Default: today at the extracted time, or 4 hours from now if no time
+        dueTime = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+      }
+
+      return {
+        toolName: 'create_reminder',
+        params: {
+          title,
+          dueTime,
+          category: 'personal',
+          priority: 'medium',
+        },
+      };
     }
 
     return null;

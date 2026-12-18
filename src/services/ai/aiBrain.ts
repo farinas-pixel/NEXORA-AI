@@ -220,6 +220,7 @@ export const AIBrain = {
     let safetyConfirmationRequired:
       BrainProcessingResult['safetyConfirmationRequired'];
 
+    // --- Explicit reminder keyword detection (existing behavior) ---
     const isTanglishReminder =
       lower.includes('reminder podu') ||
       lower.includes('reminder vey') ||
@@ -238,16 +239,34 @@ export const AIBrain = {
       lower.includes('set reminder for') ||
       lower.includes('set a reminder');
 
-    if (
-      isTanglishReminder ||
-      isHindiReminder ||
-      isEnglishReminder
-    ) {
-      const parsed =
-        this.parseReminderDetails(
-          rawInput,
-          detectedLanguage
-        );
+    const isExplicitReminder = isTanglishReminder || isHindiReminder || isEnglishReminder;
+
+    // --- Implicit reminder detection via ToolManager (no "reminder" keyword required) ---
+    const implicitToolIntent =
+      !isExplicitReminder ? ToolManager.detectToolIntent(rawInput) : null;
+
+    if (isExplicitReminder || implicitToolIntent) {
+      let parsed: { title: string; dueTime: string; category: ReminderItem['category'] };
+
+      if (isExplicitReminder) {
+        parsed = this.parseReminderDetails(rawInput, detectedLanguage);
+      } else if (implicitToolIntent) {
+        // Implicit reminder: ToolManager already extracted title and dueTime
+        const params = implicitToolIntent.params as Record<string, unknown>;
+        parsed = {
+          title: (params.title as string) || 'Reminder',
+          dueTime: (params.dueTime as string) || new Date(Date.now() + 4 * 3600 * 1000).toISOString(),
+          category: (params.category as ReminderItem['category']) || 'personal',
+        };
+      } else {
+        // Should not reach here, but provide a safe fallback
+        parsed = this.parseReminderDetails(rawInput, detectedLanguage);
+      }
+
+      // Stable client id for idempotency: same request processed twice
+      // must not create duplicate reminders. Derive from title + dueTime
+      // so retries of the same reminder map to the same client_id.
+      const clientId = `rem_${parsed.title.trim().toLowerCase().replace(/\s+/g, '_')}_${new Date(parsed.dueTime).getTime()}`;
 
       try {
         const saveResult = await ReminderService.createReminder(
@@ -259,6 +278,7 @@ export const AIBrain = {
             notes:
               `Created via ${detectedLanguage} ` +
               `voice/text parsing`,
+            clientId,
           }
         );
 
@@ -795,60 +815,76 @@ export const AIBrain = {
       targetTime.setDate(targetTime.getDate() + 1);
     }
 
-    // Match explicit time patterns like "6 AM", "6:30 PM", "18:00", "7 mani", "8 baje"
-    const explicitTimeMatch = lower.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje|mani|clock|o'clock)?/i);
-
-    let parsedHour: number | null = null;
-    let parsedMinute = 0;
-
-    if (explicitTimeMatch && explicitTimeMatch[1]) {
-      const rawHour = parseInt(explicitTimeMatch[1], 10);
-      const rawMin = explicitTimeMatch[2] ? parseInt(explicitTimeMatch[2], 10) : 0;
-      const meridiem = explicitTimeMatch[3] ? explicitTimeMatch[3].toLowerCase() : '';
-
-      if (rawHour >= 0 && rawHour <= 24) {
-        parsedHour = rawHour;
-        parsedMinute = rawMin;
-
-        const isMorning =
-          meridiem === 'am' ||
-          lower.includes('morning') ||
-          lower.includes('subah') ||
-          lower.includes('kaalai') ||
-          lower.includes('kalai');
-
-        const isEveningOrNight =
-          meridiem === 'pm' ||
-          lower.includes('evening') ||
-          lower.includes('night') ||
-          lower.includes('shaam') ||
-          lower.includes('maala') ||
-          lower.includes('iravu');
-
-        if (isEveningOrNight && !isMorning && parsedHour < 12) {
-          parsedHour += 12;
-        } else if (isMorning && parsedHour === 12) {
-          parsedHour = 0;
-        }
-      }
+    // --- Relative time parsing: "innum 30 minutes la", "in 30 minutes", "after 1 hour" ---
+    const relativeMatch = lower.match(/(innum|in|after)\s+(\d+)\s*(minute|min|manut|nera|hour|oras)\w*/i);
+    if (relativeMatch) {
+      const amount = parseInt(relativeMatch[2], 10);
+      const unit = relativeMatch[3].toLowerCase();
+      const ms = unit.startsWith('hour') || unit.startsWith('oras')
+        ? amount * 60 * 60 * 1000
+        : amount * 60 * 1000;
+      targetTime.setTime(Date.now() + ms);
     }
 
-    if (parsedHour !== null) {
-      targetTime.setHours(parsedHour, parsedMinute, 0, 0);
+    // Match explicit time patterns like "6 AM", "6:30 PM", "18:00", "7 mani", "8 baje"
+    // Only apply when no relative time was specified, so "in 1 hour" isn't overridden
+    // by the bare digit "1" being read as 1:00 AM.
+    if (!relativeMatch) {
+      const explicitTimeMatch = lower.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje|mani|clock|o'clock)?/i);
 
-      // If time has already passed today and neither tomorrow nor today was explicitly stated, schedule for tomorrow
-      if (!isTomorrow && !isToday && targetTime.getTime() <= Date.now()) {
-        targetTime.setDate(targetTime.getDate() + 1);
+      let parsedHour: number | null = null;
+      let parsedMinute = 0;
+
+      if (explicitTimeMatch && explicitTimeMatch[1]) {
+        const rawHour = parseInt(explicitTimeMatch[1], 10);
+        const rawMin = explicitTimeMatch[2] ? parseInt(explicitTimeMatch[2], 10) : 0;
+        const meridiem = explicitTimeMatch[3] ? explicitTimeMatch[3].toLowerCase() : '';
+
+        if (rawHour >= 0 && rawHour <= 24) {
+          parsedHour = rawHour;
+          parsedMinute = rawMin;
+
+          const isMorning =
+            meridiem === 'am' ||
+            lower.includes('morning') ||
+            lower.includes('subah') ||
+            lower.includes('kaalai') ||
+            lower.includes('kalai');
+
+          const isEveningOrNight =
+            meridiem === 'pm' ||
+            lower.includes('evening') ||
+            lower.includes('night') ||
+            lower.includes('shaam') ||
+            lower.includes('maala') ||
+            lower.includes('iravu');
+
+          if (isEveningOrNight && !isMorning && parsedHour < 12) {
+            parsedHour += 12;
+          } else if (isMorning && parsedHour === 12) {
+            parsedHour = 0;
+          }
+        }
       }
-    } else {
-      // Default to 4 hours in future
-      targetTime.setTime(Date.now() + 4 * 3600 * 1000);
+
+      if (parsedHour !== null) {
+        targetTime.setHours(parsedHour, parsedMinute, 0, 0);
+
+        // If time has already passed today and neither tomorrow nor today was explicitly stated, schedule for tomorrow
+        if (!isTomorrow && !isToday && targetTime.getTime() <= Date.now()) {
+          targetTime.setDate(targetTime.getDate() + 1);
+        }
+      } else {
+        // Default to 4 hours in future
+        targetTime.setTime(Date.now() + 4 * 3600 * 1000);
+      }
     }
 
     // Clean title extraction: remove common reminder trigger phrases while preserving actual task subject (e.g. "study", "call mom")
     let cleanedTitle = input
       .replace(/^(remind me to|create reminder to|create reminder for|set reminder for|set reminder to|reminder)\s+/i, '')
       .replace(/(naalaiku|inniku|kal|aaj|tomorrow|today)\s*/gi, '')
+      .replace(/(innum|in|after)\s+\d+\s*(minute|min|manut|nera|hour|oras)\w*/gi, '')
       .replace(/(at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|o'clock)?)/gi, '')
       .replace(/(\d{1,2}\s*(?:mani|baje|am|pm)?\s*(?:ku)?)/gi, '')
       .replace(/(reminder\s*(?:podu|vey|lagao|karo)?)/gi, '')

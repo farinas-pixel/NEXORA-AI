@@ -924,24 +924,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
-      // Build confirmation text for the assistant message
+      // Build confirmation text for the assistant message.
+      // The confirmation is placed at the TOP of the assistant response
+      // so the saved-reminder highlight is immediately visible.
       let confirmationText = '';
       if (reminderConfirmation) {
         if (reminderConfirmation.saved) {
-          confirmationText = `\n\n${reminderConfirmation.message}`;
+          confirmationText = `${reminderConfirmation.message}\n\n`;
         } else if (
           reminderConfirmation.status === 'pending_sync' ||
           reminderConfirmation.status === 'local_only'
         ) {
-          confirmationText = `\n\n⏳ ${reminderConfirmation.message}`;
+          confirmationText = `⏳ ${reminderConfirmation.message}\n\n`;
         } else {
-          confirmationText = `\n\n❌ ${reminderConfirmation.message}`;
+          confirmationText = `❌ ${reminderConfirmation.message}\n\n`;
         }
       }
 
       const finalOutput = directToolOutput
-        ? `${directToolOutput.output}\n\n${brainResult.aiResponseText}${confirmationText}`
-        : `${brainResult.aiResponseText}${confirmationText}`;
+        ? `${confirmationText}${directToolOutput.output}\n\n${brainResult.aiResponseText}`
+        : `${confirmationText}${brainResult.aiResponseText}`;
 
       const botMsg: ChatMessage = {
         id: `msg_${Date.now() + 1}`,

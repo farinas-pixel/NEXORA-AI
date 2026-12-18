@@ -438,11 +438,7 @@ export const ActiveChatScreen: React.FC<ActiveChatScreenProps> = ({
             </View>
           )}
 
-          {/* Message Text */}
-          <Text style={styles.messageText}>{item.text}</Text>
-          <Text style={styles.timestamp}>{item.timestamp}</Text>
-
-          {/* Reminder Confirmation Card (verified persistence) */}
+          {/* Reminder Confirmation Card (verified persistence) — at TOP of assistant message */}
           {!isUser && item.reminderConfirmation && (
             <View style={styles.confirmationCard}>
               {item.reminderConfirmation.saved ? (
@@ -500,6 +496,10 @@ export const ActiveChatScreen: React.FC<ActiveChatScreenProps> = ({
               )}
             </View>
           )}
+
+          {/* Message Text */}
+          <Text style={styles.messageText}>{item.text}</Text>
+          <Text style={styles.timestamp}>{item.timestamp}</Text>
 
           {/* Follow-up Suggestion Chips */}
           {!isUser && item.followUpSuggestions && item.followUpSuggestions.length > 0 && (
