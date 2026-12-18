@@ -38,6 +38,9 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
     }
   }, [navigation, hasCompletedIntro, hasSelectedLanguage, isAuthReady]);
 
+  const tryNavigateRef = useRef(tryNavigate);
+  tryNavigateRef.current = tryNavigate;
+
   useEffect(() => {
     // Smooth progress bar loading sequence matching Screen 01 reference
     const animation = Animated.timing(progressAnim, {
@@ -48,26 +51,26 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
 
     animation.start(() => {
       animationDoneRef.current = true;
-      tryNavigate();
+      tryNavigateRef.current();
     });
 
     // Safety timeout ensures navigation never deadlocks
     const safetyTimer = setTimeout(() => {
       animationDoneRef.current = true;
-      tryNavigate();
+      tryNavigateRef.current();
     }, 2800);
 
     return () => {
       animation.stop();
       clearTimeout(safetyTimer);
     };
-  }, [progressAnim, tryNavigate]);
+  }, [progressAnim]);
 
   useEffect(() => {
     if (animationDoneRef.current) {
-      tryNavigate();
+      tryNavigateRef.current();
     }
-  }, [isAuthReady, tryNavigate]);
+  }, [isAuthReady, hasCompletedIntro, hasSelectedLanguage]);
 
   const progressBarWidth = progressAnim.interpolate({
     inputRange: [0, 1],
