@@ -43,7 +43,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
     } else {
       navigation.replace('Welcome');
     }
-  }, [navigation, isAuthReady, hasCompletedIntro, hasSelectedLanguage, forceNavigateRef.current]);
+  }, [navigation, isAuthReady, hasCompletedIntro, hasSelectedLanguage]);
 
   const tryNavigateRef = useRef(tryNavigate);
   tryNavigateRef.current = tryNavigate;
