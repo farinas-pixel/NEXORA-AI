@@ -393,6 +393,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     restoreInProgressRef.current = true;
 
+    // Hard deadline: guarantee isAuthReady is set within 20 seconds regardless of
+    // what happens inside the restore loop. This prevents the splash screen from
+    // remaining stuck indefinitely if Supabase is unreachable, a storage operation
+    // hangs, or any other unexpected delay occurs. A hard-deadline resolution does
+    // NOT authenticate the user — isAuthenticated stays false and is only set to
+    // true on result.status === 'success' from restoreSession().
+    const HARD_DEADLINE_MS = 20000;
+    let hardDeadlineResolved = false;
+    const hardDeadlineTimer = setTimeout(() => {
+      if (hardDeadlineResolved) return;
+      hardDeadlineResolved = true;
+      if (!hasCompletedAuthResolutionRef.current) {
+        console.warn(
+          '[AppContext] Session restoration hard deadline exceeded — forcing isAuthReady=true',
+        );
+        setIsAuthenticated(false);
+        setUser(null);
+        userRef.current = null;
+        StorageService.setActiveUser(null);
+        setRestoreStatus('error');
+        setRestoreError(new Error('Session restoration hard deadline exceeded'));
+        setIsAuthReady(true);
+        hasCompletedAuthResolutionRef.current = true;
+      }
+    }, HARD_DEADLINE_MS);
+
     try {
       const SESSION_RESTORE_TIMEOUT_MS = 10000;
       const MAX_RESTORE_RETRIES = 1;
@@ -432,8 +458,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           if (result.status === 'no-session') {
             // Genuine confirmed no-session — route to Welcome, not retry.
-            // Clear any stale authenticated user state so cached local data
-            // cannot leave isAuthenticated=true without a Supabase session.
             setIsAuthenticated(false);
             setUser(null);
             userRef.current = null;
@@ -463,14 +487,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
+      hardDeadlineResolved = true;
+      clearTimeout(hardDeadlineTimer);
       hasCompletedAuthResolutionRef.current = true;
       // Set isAuthReady once the restore attempt reaches any terminal state
       // (success, no-session, or error). A restore error does NOT authenticate
       // the user — isAuthenticated remains false and is only set to true on
-      // result.status === 'success' above. This prevents the splash-screen
-      // deadlock when Supabase is unreachable on Netlify/web.
+      // result.status === 'success' above.
       setIsAuthReady(true);
     } catch (err) {
+      hardDeadlineResolved = true;
+      clearTimeout(hardDeadlineTimer);
       // Defensive: guarantee isAuthReady is set even if an unexpected throw
       // escapes the restore loop, so a failed optional service can never keep
       // the app stuck on the Splash screen.
@@ -479,6 +506,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setRestoreError(err as Error);
       setIsAuthReady(true);
     } finally {
+      hardDeadlineResolved = true;
+      clearTimeout(hardDeadlineTimer);
       restoreInProgressRef.current = false;
     }
   }, []);

@@ -75,3 +75,6 @@ test_device_dump.xml
 
 # Supabase CLI cache
 supabase/.temp/
+
+# Local Netlify folder
+.netlify

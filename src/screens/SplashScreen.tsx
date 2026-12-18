@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useCallback } from 'react';
 import { View, Text, StyleSheet, Animated } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppBackground } from '../components/common/AppBackground';
@@ -14,19 +14,26 @@ interface SplashScreenProps {
 export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
   const progressAnim = useRef(new Animated.Value(0)).current;
-  const { isAuthenticated, isAuthReady, hasCompletedOnboarding, hasCompletedIntro, hasSelectedLanguage, t } = useApp();
+  const { isAuthenticated, isAuthReady, hasCompletedIntro, hasSelectedLanguage, t } = useApp();
   const animationDoneRef = useRef(false);
   const hasNavigatedRef = useRef(false);
   const authStateRef = useRef({ isAuthenticated, isAuthReady });
   authStateRef.current = { isAuthenticated, isAuthReady };
+  // Hard-deadline escape hatch: when true, navigation proceeds even if isAuthReady is false.
+  const forceNavigateRef = useRef(false);
 
-  const tryNavigate = React.useCallback(() => {
-    if (!animationDoneRef.current || !isAuthReady || hasNavigatedRef.current) {
-      return;
-    }
+  // Determine and perform the destination route using literal screen names so
+  // TypeScript can match them to the overloaded navigation.replace() signatures.
+  const tryNavigate = useCallback((): void => {
+    if (hasNavigatedRef.current) return;
+    if (!animationDoneRef.current && !forceNavigateRef.current) return;
+    // When not forced, require auth resolution before routing.
+    if (!forceNavigateRef.current && !isAuthReady) return;
+
     hasNavigatedRef.current = true;
-    // Intro video takes priority on first-ever launch.
+
     if (!hasCompletedIntro) {
+      // Intro video takes priority on first-ever launch.
       navigation.replace('IntroVideo');
     } else if (!hasSelectedLanguage) {
       // First launch after intro: show language selection.
@@ -36,13 +43,13 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
     } else {
       navigation.replace('Welcome');
     }
-  }, [navigation, hasCompletedIntro, hasSelectedLanguage, isAuthReady]);
+  }, [navigation, isAuthReady, hasCompletedIntro, hasSelectedLanguage, forceNavigateRef.current]);
 
   const tryNavigateRef = useRef(tryNavigate);
   tryNavigateRef.current = tryNavigate;
 
+  // Animation: 2.4s progress bar with completion callback
   useEffect(() => {
-    // Smooth progress bar loading sequence matching Screen 01 reference
     const animation = Animated.timing(progressAnim, {
       toValue: 1,
       duration: 2400,
@@ -54,7 +61,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
       tryNavigateRef.current();
     });
 
-    // Safety timeout ensures navigation never deadlocks
+    // Safety timer: fires at 2.8s if the animation callback was skipped
     const safetyTimer = setTimeout(() => {
       animationDoneRef.current = true;
       tryNavigateRef.current();
@@ -66,11 +73,26 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ navigation }) => {
     };
   }, [progressAnim]);
 
+  // Re-evaluate navigation whenever auth/preference state resolves after animation
   useEffect(() => {
     if (animationDoneRef.current) {
       tryNavigateRef.current();
     }
   }, [isAuthReady, hasCompletedIntro, hasSelectedLanguage]);
+
+  // Hard deadline: guarantee the splash screen never remains stuck indefinitely.
+  // If auth restoration or preference loading is still pending after 8s, navigate
+  // anyway using whatever state is available. Welcome is the safe default for
+  // unauthenticated/unknown users. This does NOT mark the user as authenticated —
+  // it only allows the UI to leave the splash screen.
+  useEffect(() => {
+    const hardTimer = setTimeout(() => {
+      forceNavigateRef.current = true;
+      tryNavigateRef.current();
+    }, 8000);
+
+    return () => clearTimeout(hardTimer);
+  }, []);
 
   const progressBarWidth = progressAnim.interpolate({
     inputRange: [0, 1],
